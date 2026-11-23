@@ -1,4 +1,4 @@
-# 2D 栅格地图微调工具 (`map-optimizer`)
+# nav2-map-editor
 
 面向 ROS 2 / Nav2（尤其是由 3D 点云导出的 `.yaml` + `.pgm` 占据栅格地图）的轻量级桌面像素微调工具。
 
@@ -21,7 +21,7 @@
 ## 目录结构
 
 ```text
-graph_optimization/
+nav2-map-editor/
 ├── map_optimizer/
 │   ├── app.py           # CLI 与 GUI 入口
 │   ├── map_model.py     # ROS 2 PGM/YAML 读写、三值编解码、只读 PCD 解析投影
@@ -43,16 +43,20 @@ graph_optimization/
 ### 方式一：直接运行
 
 ```bash
-cd /home/xiaocheng/graph_optimization
+git clone https://github.com/WrenInk/nav2-map-editor.git
+cd nav2-map-editor
 ./run.sh /path/to/map.yaml
 ```
 
 ### 方式二：安装为命令行工具 (`pip`)
 
 ```bash
+pip install git+https://github.com/WrenInk/nav2-map-editor.git
+# 或克隆后本地安装
 pip install .
-# 安装后可在任意目录启动
-map-optimizer /path/to/map.yaml
+
+# 安装后可在任意目录直接启动
+nav2-map-editor /path/to/map.yaml
 ```
 
 ## 常用快捷键

@@ -22,7 +22,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     app = QApplication(sys.argv[:1])
-    app.setApplicationName("2D Map Pixel Editor")
+    app.setApplicationName("nav2-map-editor")
     win = MainWindow(initial_path=args.map_file)
     win.show()
     return app.exec_()
