@@ -31,10 +31,23 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from .annotation_model import AnnotationDocument
+from .annotation_panel import AnnotationPanel
 from .canvas import MapCanvas
+from .drawer_stack import SlidingStackedWidget
 from .icons import make_icon, make_swatch_icon
 from .map_model import CELL_FREE, CELL_OCCUPIED, CELL_UNKNOWN, MapDocument, load_pcd_xyz
+from .pcd_canvas_3d import Pcd3DCanvas
 from .pcd_controls import PcdCompactPanel
+from .pcd_model import (
+    PcdDocument,
+    rasterize_pcd_25d,
+    rasterize_pcd_multilayer,
+    rasterize_pcd_to_map,
+    run_pcd_pipeline,
+    save_multilayer_maps,
+)
+from .pcd_stage_panel import PcdStagePanel
 
 
 STYLESHEET = """
@@ -128,22 +141,32 @@ class MainWindow(QMainWindow):
     VIEW_INFLATION = "inflation"
     VIEW_PCD = "pcd"
 
+    STAGE_PCD = 0
+    STAGE_GRID = 1
+    STAGE_ANNOTATE = 2
+
     def __init__(self, initial_path: Optional[Path | str] = None) -> None:
         super().__init__()
-        self.setWindowTitle("2D 栅格地图微调工具")
-        self.resize(1120, 740)
+        self.setWindowTitle("2D 栅格地图微调与标注工具")
+        self.setMinimumSize(960, 740)
+        self.resize(1140, 760)
         self.setAcceptDrops(True)
         self.setStyleSheet(STYLESHEET)
 
         self.doc: Optional[MapDocument] = None
+        self.annotation_doc: Optional[AnnotationDocument] = None
+        self.pcd_doc: Optional[PcdDocument] = None
         self.pcd_path: Optional[Path] = None
         self._pcd_z_bounds: Optional[tuple[float, float]] = None
         self.view_mode: str = self.VIEW_PLAIN
+        self.current_stage: int = self.STAGE_GRID
         self.canvas = MapCanvas(self)
+        self.pcd_canvas_3d = Pcd3DCanvas(self)
         self._needs_initial_fit = False
         self._tool_buttons: Dict[str, QPushButton] = {}
         self._color_buttons: Dict[int, QPushButton] = {}
         self._mode_buttons: Dict[str, QPushButton] = {}
+        self._stage_buttons: Dict[int, QPushButton] = {}
         self._compare_key_held = False
         self._compare_btn_held = False
 
@@ -157,11 +180,27 @@ class MainWindow(QMainWindow):
             app.installEventFilter(self)
 
         self.canvas.documentChanged.connect(self._on_document_changed)
+        self.canvas.annotationsChanged.connect(self._on_annotations_changed)
+        self.canvas.goalSelectedChanged.connect(self._on_canvas_goal_selected)
+        self.canvas.openMapRequested.connect(self._on_empty_canvas_open)
         self.canvas.cursorMoved.connect(self._on_cursor_moved)
         self.canvas.measureUpdated.connect(self.lbl_msg.setText)
 
+        self.pcd_canvas_3d.openPcdRequested.connect(self.on_open_pcd_stage_dialog)
+        self.pcd_canvas_3d.previewLayerClicked.connect(self._on_preview_layer_clicked)
+
+        self._pcd_preview_timer = QTimer(self)
+        self._pcd_preview_timer.setSingleShot(True)
+        self._pcd_preview_timer.setInterval(60)
+        self._pcd_preview_timer.timeout.connect(self._update_pcd_live_preview)
+
         if initial_path is not None:
-            self.load_map(Path(initial_path))
+            p0 = Path(initial_path)
+            if p0.suffix.lower() == ".pcd":
+                self.switch_stage(self.STAGE_PCD, animate=False)
+                self.load_pcd_stage(p0)
+            else:
+                self.load_map(p0)
         else:
             self._update_ui_state()
 
@@ -217,20 +256,35 @@ class MainWindow(QMainWindow):
         self.act_fit = QAction(make_icon("fit"), "适应窗口", self)
         self.act_fit.setToolTip("适应窗口缩放 (F)")
         self.act_fit.setShortcut("F")
-        self.act_fit.triggered.connect(self.canvas.fit_to_view)
+        self.act_fit.triggered.connect(self._on_fit_view)
         tb.addAction(self.act_fit)
 
         tb.addSeparator()
 
-        self.btn_compare = QPushButton()
-        self.btn_compare.setObjectName("compareBtn")
-        self.btn_compare.setIcon(make_icon("compare"))
-        self.btn_compare.setIconSize(QSize(22, 22))
-        self.btn_compare.setFixedSize(36, 32)
-        self.btn_compare.setToolTip("按住对比原图，松开恢复当前（也可长按 V 键）")
-        self.btn_compare.pressed.connect(self._on_compare_btn_pressed)
-        self.btn_compare.released.connect(self._on_compare_btn_released)
-        tb.addWidget(self.btn_compare)
+        # Direct stage entry switcher (supports starting from any stage)
+        stage_box = QWidget(self)
+        stage_box.setStyleSheet("background-color: transparent;")
+        st_lay = QHBoxLayout(stage_box)
+        st_lay.setContentsMargins(2, 0, 2, 0)
+        st_lay.setSpacing(4)
+        self._stage_btn_group = QButtonGroup(self)
+        self._stage_btn_group.setExclusive(True)
+        for sid, label, tip in [
+            (self.STAGE_PCD, "1. PCD 优化", "进入 PCD 点云优化与压制 2D 栅格阶段"),
+            (self.STAGE_GRID, "2. 栅格优化", "进入栅格像素微调阶段"),
+            (self.STAGE_ANNOTATE, "3. 栅格标注", "直接进入 Goal / 禁行区 / 限速区标注阶段"),
+        ]:
+            sbtn = QPushButton(label)
+            sbtn.setCheckable(True)
+            sbtn.setFixedHeight(28)
+            sbtn.setToolTip(tip)
+            sbtn.setStyleSheet("QPushButton { padding: 2px 10px; font-size: 12px; }")
+            sbtn.clicked.connect(lambda checked, target=sid: self._on_toolbar_stage_clicked(target))
+            self._stage_btn_group.addButton(sbtn)
+            self._stage_buttons[sid] = sbtn
+            st_lay.addWidget(sbtn)
+        self._stage_buttons[self.STAGE_GRID].setChecked(True)
+        tb.addWidget(stage_box)
 
     @staticmethod
     def _sep() -> QFrame:
@@ -263,18 +317,33 @@ class MainWindow(QMainWindow):
         h_lay.setContentsMargins(0, 0, 0, 0)
         h_lay.setSpacing(0)
 
-        sidebar_scroll = QScrollArea()
-        sidebar_scroll.setObjectName("sidebar")
-        sidebar_scroll.setFixedWidth(196)
-        sidebar_scroll.setWidgetResizable(True)
-        sidebar_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        sidebar_scroll.setFrameShape(QScrollArea.NoFrame)
+        # Left stage drawer container (smooth horizontal slide between stages)
+        self.stage_drawer = SlidingStackedWidget(self, duration_ms=220)
+        self.stage_drawer.setObjectName("sidebar")
+        self.stage_drawer.setFixedWidth(204)
 
+        # Stage 0: Non-destructive PCL Optimization & Live 2D/2.5D/Multi-Layer Preview Sidebar
+        self.pcd_stage_panel = PcdStagePanel(self)
+        self.pcd_stage_panel.openPcdRequested.connect(self.on_open_pcd_stage_dialog)
+        self.pcd_stage_panel.applyPipelineRequested.connect(self._on_apply_pcd_pipeline)
+        self.pcd_stage_panel.previewParamsChanged.connect(self._schedule_pcd_preview)
+        self.pcd_stage_panel.savePcdRequested.connect(self.on_save_pcd)
+        self.pcd_stage_panel.nextStageRequested.connect(self.request_rasterize_to_grid)
+        self.stage_drawer.addWidget(self.pcd_stage_panel)
+
+        # Stage 1: Existing Grid Optimization Sidebar (no scrollbars, unified height)
         sidebar = QWidget()
         sidebar.setObjectName("sidebar")
         s_lay = QVBoxLayout(sidebar)
-        s_lay.setContentsMargins(8, 10, 8, 10)
-        s_lay.setSpacing(8)
+        s_lay.setContentsMargins(8, 8, 8, 8)
+        s_lay.setSpacing(6)
+
+        grid_hdr = QLabel("阶段 2 · 栅格优化")
+        grid_hdr.setStyleSheet(
+            "color: #38bdf8; font-size: 11.5px; font-weight: 600; "
+            "padding: 3px 6px; background-color: #1b2838; border-radius: 4px;"
+        )
+        s_lay.addWidget(grid_hdr)
 
         # Exclusive tool group shared by Brush, Rect, Fill, and Ruler
         self.tool_group = QButtonGroup(self)
@@ -432,10 +501,56 @@ class MainWindow(QMainWindow):
         self.mode_stack.setCurrentIndex(0)
         s_lay.addWidget(self.mode_stack)
         s_lay.addStretch(1)
+        s_lay.addWidget(self._sep())
 
-        sidebar_scroll.setWidget(sidebar)
-        h_lay.addWidget(sidebar_scroll)
-        h_lay.addWidget(self.canvas, 1)
+        # Hold-to-compare original lives inside Grid Optimization drawer
+        self.btn_compare = QPushButton("按住对比原图 (V)")
+        self.btn_compare.setObjectName("compareBtn")
+        self.btn_compare.setIcon(make_icon("compare", size=18))
+        self.btn_compare.setIconSize(QSize(18, 18))
+        self.btn_compare.setFixedHeight(30)
+        self.btn_compare.setToolTip("按住对比原图，松开恢复当前（也可长按 V 键）")
+        self.btn_compare.pressed.connect(self._on_compare_btn_pressed)
+        self.btn_compare.released.connect(self._on_compare_btn_released)
+        s_lay.addWidget(self.btn_compare)
+
+        self.btn_next_to_annotate = QPushButton("下一项：栅格标注")
+        self.btn_next_to_annotate.setIcon(make_icon("next_stage", size=16))
+        self.btn_next_to_annotate.setFixedHeight(32)
+        self.btn_next_to_annotate.setToolTip("完成栅格优化，抽屉式切换至栅格标注工具栏")
+        self.btn_next_to_annotate.setStyleSheet(
+            "QPushButton { background-color: #1d4ed8; border: 1px solid #3b82f6; font-weight: 600; }"
+            "QPushButton:hover { background-color: #2563eb; }"
+        )
+        self.btn_next_to_annotate.clicked.connect(self.request_enter_annotation)
+        s_lay.addWidget(self.btn_next_to_annotate)
+
+        self.stage_drawer.addWidget(sidebar)
+
+        # Stage 2: Grid Annotation Sidebar (no scrollbars, unified height)
+        self.annotation_panel = AnnotationPanel(self)
+        self.annotation_panel.toolChanged.connect(self._on_ann_tool_changed)
+        self.annotation_panel.drawModeChanged.connect(self.canvas.set_annotation_draw_mode)
+        self.annotation_panel.brushSizeChanged.connect(self.canvas.set_annotation_brush_size)
+        self.annotation_panel.speedPercentChanged.connect(self.canvas.set_annotation_speed_percent)
+        self.annotation_panel.layerVisibilityChanged.connect(self.canvas.set_annotation_visibility)
+        self.annotation_panel.inflationReferenceToggled.connect(self.canvas.set_annotation_inflation)
+        self.annotation_panel.goalSelected.connect(self.canvas.set_selected_goal)
+        self.annotation_panel.goalParamsChanged.connect(self._on_goal_params_changed)
+        self.annotation_panel.goalRenameRequested.connect(self._on_goal_rename)
+        self.annotation_panel.goalDeleteRequested.connect(self._on_goal_delete)
+        self.annotation_panel.saveRequested.connect(self.on_save_annotations)
+        self.annotation_panel.prevStageRequested.connect(self.request_return_to_grid_edit)
+        self.stage_drawer.addWidget(self.annotation_panel)
+
+        self.stage_drawer.setCurrentIndex(self.STAGE_GRID)
+        h_lay.addWidget(self.stage_drawer)
+
+        self.canvas_stack = QStackedWidget(self)
+        self.canvas_stack.addWidget(self.pcd_canvas_3d)  # index 0: 3D PCD Canvas
+        self.canvas_stack.addWidget(self.canvas)         # index 1: 2D Grid & Annotation Canvas
+        self.canvas_stack.setCurrentWidget(self.canvas)
+        h_lay.addWidget(self.canvas_stack, 1)
 
     def _build_statusbar(self) -> None:
         sb = QStatusBar(self)
@@ -476,8 +591,11 @@ class MainWindow(QMainWindow):
     def eventFilter(self, obj, event) -> bool:
         etype = event.type()
         if etype == QEvent.KeyPress and not event.isAutoRepeat() and event.key() == Qt.Key_V:
-            if self.isActiveWindow() and self.doc is not None and not isinstance(
-                self.focusWidget(), QDoubleSpinBox
+            if (
+                self.current_stage == self.STAGE_GRID
+                and self.isActiveWindow()
+                and self.doc is not None
+                and not isinstance(self.focusWidget(), QDoubleSpinBox)
             ):
                 self._compare_key_held = True
                 self._sync_compare_state()
@@ -676,22 +794,34 @@ class MainWindow(QMainWindow):
                 event.ignore()
                 return
             self.load_map(map_files[0])
+            if self.current_stage == self.STAGE_PCD:
+                self.switch_stage(self.STAGE_GRID, animate=True)
         if pcd_files:
-            if self.doc is None:
-                QMessageBox.information(self, "提示", "请先拖入或打开 2D 栅格地图 (.yaml / .pgm)，再加载参考点云。")
+            if self.current_stage == self.STAGE_PCD or self.doc is None:
+                self.switch_stage(self.STAGE_PCD, animate=False)
+                self.load_pcd_stage(pcd_files[0])
             else:
                 self.load_pcd_reference(pcd_files[0], auto_enable=True)
         event.acceptProposedAction()
 
     def _confirm_discard_or_save(self, action_desc: str = "继续操作") -> bool:
-        """If current map has unsaved edits, prompt Save / Discard / Cancel. Returns True if OK to proceed."""
-        if self.doc is None or not self.doc.dirty:
+        """If current PCD, map, or annotations have unsaved edits, prompt Save / Discard / Cancel."""
+        pcd_dirty = self.pcd_doc is not None and self.pcd_doc.dirty
+        grid_dirty = self.doc is not None and self.doc.dirty
+        ann_dirty = self.annotation_doc is not None and self.annotation_doc.dirty
+        if not pcd_dirty and not grid_dirty and not ann_dirty:
             return True
-        name = (self.doc.yaml_path or self.doc.image_path or Path("当前地图")).name
+        parts = []
+        if pcd_dirty:
+            parts.append("PCD 点云")
+        if grid_dirty:
+            parts.append("栅格地图")
+        if ann_dirty:
+            parts.append("栅格标注")
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Question)
         box.setWindowTitle("未保存的修改")
-        box.setText(f"地图 “{name}” 有未保存的修改，是否在{action_desc}前保存？")
+        box.setText(f"当前 {'、'.join(parts)} 有未保存的修改，是否在{action_desc}前保存？")
         btn_save = box.addButton("保存", QMessageBox.AcceptRole)
         btn_discard = box.addButton("不保存", QMessageBox.DestructiveRole)
         btn_cancel = box.addButton("取消", QMessageBox.RejectRole)
@@ -701,9 +831,500 @@ class MainWindow(QMainWindow):
         if clicked == btn_cancel:
             return False
         if clicked == btn_save:
-            self.on_save()
-            return not self.doc.dirty
+            if pcd_dirty:
+                self.on_save_pcd()
+            if grid_dirty:
+                self.on_save_grid()
+            if ann_dirty:
+                self.on_save_annotations()
+            return not (
+                (self.pcd_doc is not None and self.pcd_doc.dirty)
+                or (self.doc is not None and self.doc.dirty)
+                or (self.annotation_doc is not None and self.annotation_doc.dirty)
+            )
         return clicked == btn_discard
+
+    # ------------------------------------------------------------------
+    # Stage 1: PCD Optimization & Rasterization
+    # ------------------------------------------------------------------
+    def _on_empty_canvas_open(self) -> None:
+        if self.current_stage == self.STAGE_PCD:
+            self.on_open_pcd_stage_dialog()
+        else:
+            self.on_open_dialog()
+
+    def on_open_pcd_stage_dialog(self) -> None:
+        start_dir = (
+            str(self.pcd_doc.source_path.parent)
+            if (self.pcd_doc and self.pcd_doc.source_path)
+            else (str(self.doc.yaml_path.parent) if (self.doc and self.doc.yaml_path) else str(Path.cwd()))
+        )
+        fname, _ = QFileDialog.getOpenFileName(
+            self,
+            "打开 3D 点云文件 (.pcd)",
+            start_dir,
+            "点云文件 (*.pcd);;所有文件 (*)",
+        )
+        if fname:
+            self.load_pcd_stage(Path(fname))
+
+    def _on_fit_view(self) -> None:
+        if self.current_stage == self.STAGE_PCD:
+            self.pcd_canvas_3d.fit_to_view()
+        else:
+            self.canvas.fit_to_view()
+
+    def load_pcd_stage(self, path: Path | str) -> bool:
+        try:
+            pdoc = PcdDocument.load(path)
+        except Exception as exc:
+            QMessageBox.critical(self, "打开点云失败", f"无法读取点云文件:\n{exc}")
+            return False
+
+        self.pcd_doc = pdoc
+        z0, z1 = pdoc.z_bounds()
+        self.pcd_stage_panel.set_loaded(
+            True,
+            (pdoc.source_path.name if pdoc.source_path else "点云"),
+            raw_points=len(pdoc.original_points),
+            cur_points=pdoc.num_points,
+            z_min=z0,
+            z_max=z1,
+        )
+        self.pcd_canvas_3d.set_pcd_document(pdoc, fit=True)
+        self._update_pcd_live_preview()
+        self._update_ui_state()
+        self.lbl_coord.setText(f"点云: {pdoc.num_points:,} 点 | Z: {z0:+.2f}~{z1:+.2f}m")
+        self.lbl_msg.setText(f"已加载 3D 点云: {pdoc.source_path.name if pdoc.source_path else ''} ({pdoc.num_points:,} 点)")
+        return True
+
+    def _schedule_pcd_preview(self) -> None:
+        if self.pcd_doc is not None:
+            self._pcd_preview_timer.start()
+
+    def _on_preview_layer_clicked(self, idx: int) -> None:
+        if self.pcd_stage_panel.mode == PcdStagePanel.MODE_MULTI:
+            self.pcd_stage_panel.select_layer(idx)
+
+    def _update_pcd_live_preview(self) -> None:
+        if self.pcd_doc is None or self.pcd_doc.num_points == 0:
+            self.pcd_canvas_3d.set_grid_previews([])
+            return
+        mode = self.pcd_stage_panel.mode
+        res = self.pcd_stage_panel.spn_res.value()
+        min_pts = self.pcd_stage_panel.spn_min_pts.value()
+        pts = self.pcd_doc.points
+
+        try:
+            if mode == PcdStagePanel.MODE_2D:
+                z0, z1 = self.pcd_stage_panel.active_z_range()
+                self.pcd_canvas_3d.set_z_range(z0, z1, show_planes=True)
+                doc = rasterize_pcd_to_map(pts, resolution=res, z_min=z0, z_max=z1, min_points_per_cell=min_pts)
+                self.pcd_canvas_3d.set_grid_previews([(f"2D [{z0:+.1f}~{z1:+.1f}m]", doc.grid, None)], 0)
+            elif mode == PcdStagePanel.MODE_25D:
+                step_h = self.pcd_stage_panel.spn_step_h.value()
+                clr_h = self.pcd_stage_panel.spn_clr_h.value()
+                z0, z1 = self.pcd_doc.z_bounds()
+                self.pcd_canvas_3d.set_z_range(z0, z1, show_planes=False)
+                doc, elev = rasterize_pcd_25d(
+                    pts,
+                    resolution=res,
+                    max_step_height=step_h,
+                    clearance_height=clr_h,
+                    min_points_per_cell=min_pts,
+                )
+                self.pcd_canvas_3d.set_grid_previews([(f"2.5D Δz≤{step_h:.2f}m", doc.grid, elev)], 0)
+            else:
+                z0, z1 = self.pcd_stage_panel.active_z_range()
+                self.pcd_canvas_3d.set_z_range(z0, z1, show_planes=True)
+                layer_docs = rasterize_pcd_multilayer(
+                    pts,
+                    self.pcd_stage_panel.layers,
+                    resolution=res,
+                    min_points_per_cell=min_pts,
+                )
+                cards = [
+                    (f"{ly.name} [{ly.z_min:+.1f}~{ly.z_max:+.1f}m]", d.grid, None)
+                    for ly, d in layer_docs
+                ]
+                self.pcd_canvas_3d.set_grid_previews(cards, self.pcd_stage_panel.active_layer_index)
+        except Exception:
+            self.pcd_canvas_3d.set_grid_previews([])
+
+    def _refresh_pcd_stage_info(self) -> None:
+        if self.pcd_doc is None:
+            self.pcd_stage_panel.set_loaded(False)
+        else:
+            name = self.pcd_doc.source_path.name if self.pcd_doc.source_path else "点云"
+            self.pcd_stage_panel.set_loaded(
+                True,
+                name,
+                raw_points=len(self.pcd_doc.original_points),
+                cur_points=self.pcd_doc.num_points,
+            )
+            z0, z1 = self.pcd_doc.z_bounds()
+            self.lbl_coord.setText(f"点云: {self.pcd_doc.num_points:,} 点 | Z: {z0:+.2f}~{z1:+.2f}m")
+
+    def _on_pcd_doc_changed(self, msg: str) -> None:
+        self._refresh_pcd_stage_info()
+        self._update_pcd_live_preview()
+        self._update_ui_state()
+        self.lbl_msg.setText(msg)
+
+    def _on_apply_pcd_pipeline(self) -> None:
+        """Always recompute from immutable original_points using current PCL pipeline settings."""
+        if self.pcd_doc is None:
+            return
+        cfg = self.pcd_stage_panel.build_pipeline_config()
+        raw_n = len(self.pcd_doc.original_points)
+        try:
+            out_pts, steps = run_pcd_pipeline(self.pcd_doc.original_points, cfg)
+        except Exception as exc:
+            QMessageBox.critical(self, "PCL 优化失败", f"执行点云优化管线出错:\n{exc}")
+            return
+
+        self.pcd_doc.commit_points(out_pts)
+        z0, z1 = self.pcd_doc.z_bounds()
+        self.pcd_stage_panel.update_z_bounds(z0, z1, reset_selection=cfg.level_ground_enabled)
+        if cfg.level_ground_enabled:
+            self.pcd_canvas_3d.fit_to_view()
+        else:
+            self.pcd_canvas_3d.mark_dirty()
+
+        step_str = " → ".join(steps) if steps else "未勾选滤波（恢复原始点云）"
+        self._on_pcd_doc_changed(f"PCL 重算 [{step_str}]: {raw_n:,} → {self.pcd_doc.num_points:,} 点")
+
+    def on_save_pcd(self) -> None:
+        if self.pcd_doc is None:
+            return
+        target = self.pcd_doc.source_path
+        if target is None:
+            fname, _ = QFileDialog.getSaveFileName(
+                self, "保存优化后的点云 (.pcd)", str(Path.cwd() / "map_optimized.pcd"), "点云文件 (*.pcd)"
+            )
+            if not fname:
+                return
+            target = Path(fname)
+        try:
+            saved_p, bak_p = self.pcd_doc.save(target, create_backup=True)
+        except Exception as exc:
+            QMessageBox.critical(self, "保存点云失败", f"保存 PCD 时出错:\n{exc}")
+            return
+        self._update_ui_state()
+        bak_tip = f"\n已自动备份原文件: {bak_p.name}" if bak_p is not None else ""
+        self.lbl_msg.setText(f"已保存优化点云: {saved_p.name}")
+        QMessageBox.information(self, "PCD 保存成功", f"已保存二进制 PCD:\n{saved_p}{bak_tip}")
+
+    def request_rasterize_to_grid(self, require_confirm: bool = True) -> bool:
+        if self.pcd_doc is None or self.pcd_doc.num_points == 0:
+            QMessageBox.information(self, "提示", "请先加载 .pcd 点云文件。")
+            return False
+
+        if self.pcd_doc.dirty:
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Question)
+            box.setWindowTitle("进入下一项：压成 2D 栅格并优化")
+            box.setText("当前 PCD 点云有未保存的优化修改，是否在压制 2D 栅格前保存并备份 .pcd？")
+            btn_save = box.addButton("保存并压制栅格", QMessageBox.AcceptRole)
+            btn_skip = box.addButton("不保存直接压制", QMessageBox.DestructiveRole)
+            btn_cancel = box.addButton("取消", QMessageBox.RejectRole)
+            box.setDefaultButton(btn_save)
+            box.exec_()
+            clicked = box.clickedButton()
+            if clicked == btn_cancel:
+                return False
+            if clicked == btn_save:
+                self.on_save_pcd()
+                if self.pcd_doc.dirty:
+                    return False
+        elif require_confirm:
+            z0 = self.pcd_stage_panel.spn_z_min.value()
+            z1 = self.pcd_stage_panel.spn_z_max.value()
+            res = self.pcd_stage_panel.spn_res.value()
+            ans = QMessageBox.question(
+                self,
+                "进入下一项：压成 2D 栅格并优化",
+                f"确认按当前参数（Z=[{z0:+.2f}, {z1:+.2f}] m，分辨率 {res:.3f} m/px）压制 2D 栅格图，并切换至「栅格优化」？",
+                QMessageBox.Yes | QMessageBox.Cancel,
+                QMessageBox.Yes,
+            )
+            if ans != QMessageBox.Yes:
+                return False
+
+        mode = self.pcd_stage_panel.mode
+        res = self.pcd_stage_panel.spn_res.value()
+        min_pts = self.pcd_stage_panel.spn_min_pts.value()
+        z0, z1 = self.pcd_stage_panel.active_z_range()
+
+        try:
+            if mode == PcdStagePanel.MODE_2D:
+                new_doc = rasterize_pcd_to_map(
+                    self.pcd_doc.points,
+                    resolution=res,
+                    z_min=z0,
+                    z_max=z1,
+                    min_points_per_cell=min_pts,
+                )
+                if self.pcd_doc.source_path is not None:
+                    new_doc.save(self.pcd_doc.source_path.with_suffix(".yaml"), create_backup=True)
+                mode_tag = "2D 平面栅格"
+            elif mode == PcdStagePanel.MODE_25D:
+                step_h = self.pcd_stage_panel.spn_step_h.value()
+                clr_h = self.pcd_stage_panel.spn_clr_h.value()
+                new_doc, elev = rasterize_pcd_25d(
+                    self.pcd_doc.points,
+                    resolution=res,
+                    max_step_height=step_h,
+                    clearance_height=clr_h,
+                    min_points_per_cell=min_pts,
+                )
+                if self.pcd_doc.source_path is not None:
+                    yp = self.pcd_doc.source_path.with_suffix(".yaml")
+                    new_doc.save(yp, create_backup=True)
+                    import numpy as np
+                    np.save(str(yp.with_name(f"{yp.stem}_elevation.npy")), elev)
+                mode_tag = "2.5D 高程栅格"
+            else:
+                layer_docs = rasterize_pcd_multilayer(
+                    self.pcd_doc.points,
+                    self.pcd_stage_panel.layers,
+                    resolution=res,
+                    min_points_per_cell=min_pts,
+                )
+                active_idx = max(0, min(self.pcd_stage_panel.active_layer_index, len(layer_docs) - 1))
+                if self.pcd_doc.source_path is not None:
+                    save_multilayer_maps(
+                        self.pcd_doc.source_path.parent,
+                        self.pcd_doc.source_path.stem,
+                        layer_docs,
+                        create_backup=True,
+                    )
+                active_layer, new_doc = layer_docs[active_idx]
+                z0, z1 = active_layer.z_min, active_layer.z_max
+                mode_tag = f"多层栅格（已导出 {len(layer_docs)} 层，当前编辑 {active_layer.name}）"
+        except Exception as exc:
+            QMessageBox.critical(self, "压制栅格失败", f"点云转换栅格出错:\n{exc}")
+            return False
+
+        self.doc = new_doc
+        self.annotation_doc = AnnotationDocument.load_for_map(new_doc)
+        self.canvas.set_annotation_document(self.annotation_doc)
+        self.canvas.set_document(new_doc, fit=True)
+        self._sync_annotation_panel()
+
+        # Attach the optimized PCD as read-only reference in Stage 2 with the exact same Z slice
+        self.pcd_path = self.pcd_doc.source_path
+        self.canvas.set_pcd_points(self.pcd_doc.points)
+        fz0, fz1 = self.pcd_doc.z_bounds()
+        self._pcd_z_bounds = (fz0, fz1)
+        self.pcd_panel.set_loaded(
+            True,
+            (self.pcd_doc.source_path.name if self.pcd_doc.source_path else "优化点云"),
+            self.pcd_doc.num_points,
+            fz0,
+            fz1,
+        )
+        self.pcd_panel.set_z_range(z0, z1, emit=False)
+
+        self.set_view_mode(self.VIEW_PLAIN)
+        self.switch_stage(self.STAGE_GRID, animate=True)
+        self.lbl_coord.setText(f"尺寸: {new_doc.width}×{new_doc.height} px | 分辨率: {new_doc.metadata.resolution} m/px")
+        self.lbl_msg.setText(f"已生成{mode_tag} ({new_doc.width}×{new_doc.height} px)，已进入栅格优化")
+        return True
+
+    # ------------------------------------------------------------------
+    # Stage Transitions (Drawer Slide + Confirmation)
+    # ------------------------------------------------------------------
+    def _on_toolbar_stage_clicked(self, target_stage: int) -> None:
+        if target_stage == self.current_stage:
+            return
+        if target_stage == self.STAGE_PCD:
+            self.switch_stage(self.STAGE_PCD, animate=True)
+        elif target_stage == self.STAGE_ANNOTATE:
+            self.request_enter_annotation(require_confirm=False)
+        elif target_stage == self.STAGE_GRID:
+            if self.current_stage == self.STAGE_ANNOTATE:
+                self.request_return_to_grid_edit()
+            else:
+                self.switch_stage(self.STAGE_GRID, animate=True)
+        # Re-sync toolbar checked button if user cancelled
+        if self.current_stage in self._stage_buttons:
+            self._stage_buttons[self.current_stage].setChecked(True)
+
+    def request_enter_annotation(self, require_confirm: bool = True) -> bool:
+        if self.doc is None:
+            QMessageBox.information(self, "提示", "请先打开 2D 栅格地图 (.yaml / .pgm)，再进入栅格标注。")
+            return False
+
+        if self.doc.dirty:
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Question)
+            box.setWindowTitle("进入下一项：栅格标注")
+            box.setText("当前栅格优化有未保存的修改，是否在进入「栅格标注」前保存并备份？")
+            btn_save = box.addButton("保存并进入", QMessageBox.AcceptRole)
+            btn_skip = box.addButton("不保存直接进入", QMessageBox.DestructiveRole)
+            btn_cancel = box.addButton("取消", QMessageBox.RejectRole)
+            box.setDefaultButton(btn_save)
+            box.exec_()
+            clicked = box.clickedButton()
+            if clicked == btn_cancel:
+                return False
+            if clicked == btn_save:
+                self.on_save_grid()
+                if self.doc.dirty:
+                    return False
+        elif require_confirm:
+            ans = QMessageBox.question(
+                self,
+                "进入下一项：栅格标注",
+                "确认完成当前「栅格优化」，并切换左侧工具栏进入「栅格标注」？",
+                QMessageBox.Yes | QMessageBox.Cancel,
+                QMessageBox.Yes,
+            )
+            if ans != QMessageBox.Yes:
+                return False
+
+        self.switch_stage(self.STAGE_ANNOTATE, animate=True)
+        return True
+
+    def request_return_to_grid_edit(self) -> bool:
+        if self.annotation_doc is not None and self.annotation_doc.dirty:
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Question)
+            box.setWindowTitle("返回上一项：栅格优化")
+            box.setText("当前栅格标注有未保存的修改，返回「栅格优化」前是否先保存标注？")
+            btn_save = box.addButton("保存并返回", QMessageBox.AcceptRole)
+            btn_skip = box.addButton("不保存直接返回", QMessageBox.DestructiveRole)
+            btn_cancel = box.addButton("取消", QMessageBox.RejectRole)
+            box.setDefaultButton(btn_save)
+            box.exec_()
+            clicked = box.clickedButton()
+            if clicked == btn_cancel:
+                return False
+            if clicked == btn_save:
+                self.on_save_annotations()
+                if self.annotation_doc.dirty:
+                    return False
+
+        self.switch_stage(self.STAGE_GRID, animate=True)
+        return True
+
+    def switch_stage(self, stage: int, animate: bool = True) -> None:
+        if stage not in (self.STAGE_PCD, self.STAGE_GRID, self.STAGE_ANNOTATE):
+            return
+        self.current_stage = stage
+        self.stage_drawer.slide_to_index(stage, animate=animate)
+        if stage in self._stage_buttons:
+            self._stage_buttons[stage].setChecked(True)
+
+        if stage == self.STAGE_PCD:
+            self._compare_key_held = False
+            self._compare_btn_held = False
+            self._sync_compare_state()
+            self.canvas_stack.setCurrentWidget(self.pcd_canvas_3d)
+            self.pcd_canvas_3d.mark_dirty()
+            self.lbl_msg.setText("阶段 1 · 3D 点云优化：左键旋转/编辑，右键平移，滚轮缩放，中键或 Alt+左键随时旋转")
+        elif stage == self.STAGE_ANNOTATE:
+            self._compare_key_held = False
+            self._compare_btn_held = False
+            self._sync_compare_state()
+            self.canvas_stack.setCurrentWidget(self.canvas)
+            if self.doc is not None and self.annotation_doc is None:
+                self.annotation_doc = AnnotationDocument.load_for_map(self.doc)
+                self.canvas.set_annotation_document(self.annotation_doc)
+            self.canvas.set_stage("annotate")
+            self._sync_annotation_panel()
+            self.lbl_msg.setText("阶段 3 · 栅格标注：点击放 Goal 点（默认朝上，拖拽设朝向），或绘制禁行/限速区")
+        else:
+            self.canvas_stack.setCurrentWidget(self.canvas)
+            self.canvas.set_stage("grid_edit")
+            self.lbl_msg.setText("阶段 2 · 栅格优化")
+        self._update_ui_state()
+
+    def _sync_annotation_panel(self) -> None:
+        if self.annotation_doc is None:
+            self.annotation_panel.set_goals([], -1)
+        else:
+            self.annotation_panel.set_goals(self.annotation_doc.goals, self.canvas.selected_goal_idx)
+
+    def _on_ann_tool_changed(self, tool_id: str) -> None:
+        self.canvas.set_annotation_tool(tool_id)
+        tip = {
+            "goal": "Goal 点：左键点击默认朝上，按住拖拽设定朝向 yaw",
+            "keepout": "禁行区：绘制 Nav2 Keepout 禁入遮罩（不修改原栅格）",
+            "speed": f"限速区 ({self.canvas.ann_speed_percent}%)：绘制限速遮罩",
+            "eraser": "擦除标注：清除禁行区与限速区",
+        }.get(tool_id, "")
+        self.lbl_msg.setText(tip)
+
+    def _on_annotations_changed(self, msg: str) -> None:
+        self._sync_annotation_panel()
+        self._update_ui_state()
+        self.lbl_msg.setText(msg)
+
+    def _on_canvas_goal_selected(self, idx: int) -> None:
+        self._sync_annotation_panel()
+
+    def _on_goal_params_changed(self, idx: int, x: float, y: float, yaw_rad: float) -> None:
+        if self.annotation_doc is not None and self.annotation_doc.update_goal(
+            idx, x=x, y=y, yaw=yaw_rad
+        ):
+            self._sync_annotation_panel()
+            self.canvas.update()
+            self._update_ui_state()
+            g = self.annotation_doc.goals[idx]
+            self.lbl_msg.setText(
+                f"已更新 {g.name}: ({g.x:+.3f}, {g.y:+.3f})m, yaw={math.degrees(g.yaw):+.1f}°"
+            )
+
+    def _on_goal_rename(self, idx: int, new_name: str) -> None:
+        if self.annotation_doc is not None and self.annotation_doc.update_goal(idx, name=new_name):
+            self._sync_annotation_panel()
+            self.canvas.update()
+            self._update_ui_state()
+            self.lbl_msg.setText(f"已重命名为 {new_name}")
+
+    def _on_goal_delete(self, idx: int) -> None:
+        if self.annotation_doc is not None and self.annotation_doc.delete_goal(idx):
+            self.canvas.set_selected_goal(-1)
+            self._sync_annotation_panel()
+            self.canvas.update()
+            self._update_ui_state()
+            self.lbl_msg.setText("已删除 Goal 点")
+
+    def on_save_annotations(self) -> None:
+        if self.doc is None or self.annotation_doc is None:
+            return
+        base_yaml = self.doc.yaml_path or (self.doc.image_path.with_suffix(".yaml") if self.doc.image_path else None)
+        if base_yaml is None:
+            QMessageBox.warning(self, "无法保存标注", "请先保存 2D 栅格地图以确定输出目录。")
+            return
+        try:
+            saved_files, backup_files = self.annotation_doc.save(
+                base_yaml, self.doc.metadata, create_backup=True
+            )
+        except Exception as exc:
+            QMessageBox.critical(self, "保存标注失败", f"保存栅格标注时出错:\n{exc}")
+            return
+
+        self._update_ui_state()
+        if not saved_files:
+            self.lbl_msg.setText("当前无可导出的标注内容")
+            QMessageBox.information(self, "提示", "当前没有 Goal 点、禁行区或限速区需要导出。")
+            return
+
+        file_lines = "\n".join(f"• {p.name}" for p in saved_files)
+        bak_tip = (
+            "\n\n已自动备份原标注文件：\n" + "\n".join(f"• {b.name}" for b in backup_files)
+            if backup_files
+            else ""
+        )
+        self.lbl_msg.setText(f"已导出 {len(saved_files)} 个标注文件到 {base_yaml.parent.name}/")
+        QMessageBox.information(
+            self,
+            "标注导出成功",
+            f"已保存到目录：{base_yaml.parent}\n\n导出文件：\n{file_lines}{bak_tip}",
+        )
 
     # ------------------------------------------------------------------
     # Standard Handlers
@@ -796,11 +1417,14 @@ class MainWindow(QMainWindow):
             return False
 
         self.doc = doc
+        self.annotation_doc = AnnotationDocument.load_for_map(doc)
         self.pcd_path = None
         self._pcd_z_bounds = None
         self.pcd_panel.set_loaded(False)
         self.canvas.set_pcd_points(None)
+        self.canvas.set_annotation_document(self.annotation_doc)
         self.canvas.set_document(doc, fit=True)
+        self._sync_annotation_panel()
         self._needs_initial_fit = not self.isVisible()
         self._on_size_changed(self.slider_size.value())
 
@@ -810,13 +1434,14 @@ class MainWindow(QMainWindow):
         if sibling_pcd is not None and sibling_pcd.is_file():
             if self.load_pcd_reference(sibling_pcd, auto_enable=False):
                 pcd_hint = f"（已关联只读点云 {sibling_pcd.name}）"
+        ann_hint = "（已加载已有标注）" if self.annotation_doc.has_any() else ""
 
         self.set_view_mode(self.VIEW_PLAIN)
         self._update_ui_state()
         self.lbl_coord.setText(
             f"尺寸: {doc.width}×{doc.height} px | 分辨率: {doc.metadata.resolution} m/px"
         )
-        self.lbl_msg.setText(f"已加载: {(doc.yaml_path or doc.image_path).name}{pcd_hint}")
+        self.lbl_msg.setText(f"已加载: {(doc.yaml_path or doc.image_path).name}{pcd_hint}{ann_hint}")
         return True
 
     def on_open_dialog(self) -> None:
@@ -833,6 +1458,15 @@ class MainWindow(QMainWindow):
             self.load_map(fname)
 
     def on_save(self) -> None:
+        if self.current_stage == self.STAGE_PCD:
+            self.on_save_pcd()
+            return
+        if self.current_stage == self.STAGE_ANNOTATE:
+            self.on_save_annotations()
+            return
+        self.on_save_grid()
+
+    def on_save_grid(self) -> None:
         if self.doc is None:
             return
         if self.doc.yaml_path is None:
@@ -876,6 +1510,22 @@ class MainWindow(QMainWindow):
         )
 
     def on_undo(self) -> None:
+        if self.current_stage == self.STAGE_PCD:
+            if self.pcd_doc is not None and self.pcd_doc.undo():
+                self.pcd_canvas_3d.mark_dirty()
+                self._refresh_pcd_stage_info()
+                self._update_pcd_live_preview()
+                self._update_ui_state()
+                self.lbl_msg.setText("已撤销点云操作")
+            return
+        if self.current_stage == self.STAGE_ANNOTATE:
+            if self.annotation_doc is not None and self.annotation_doc.undo():
+                self.canvas.refresh_pixmaps()
+                self.canvas.update()
+                self._sync_annotation_panel()
+                self._update_ui_state()
+                self.lbl_msg.setText("已撤销标注")
+            return
         if self.doc is not None and self.doc.undo():
             self.canvas.refresh_pixmaps()
             self.canvas.update()
@@ -883,6 +1533,22 @@ class MainWindow(QMainWindow):
             self.lbl_msg.setText("已撤销")
 
     def on_redo(self) -> None:
+        if self.current_stage == self.STAGE_PCD:
+            if self.pcd_doc is not None and self.pcd_doc.redo():
+                self.pcd_canvas_3d.mark_dirty()
+                self._refresh_pcd_stage_info()
+                self._update_pcd_live_preview()
+                self._update_ui_state()
+                self.lbl_msg.setText("已重做点云操作")
+            return
+        if self.current_stage == self.STAGE_ANNOTATE:
+            if self.annotation_doc is not None and self.annotation_doc.redo():
+                self.canvas.refresh_pixmaps()
+                self.canvas.update()
+                self._sync_annotation_panel()
+                self._update_ui_state()
+                self.lbl_msg.setText("已重做标注")
+            return
         if self.doc is not None and self.doc.redo():
             self.canvas.refresh_pixmaps()
             self.canvas.update()
@@ -890,6 +1556,14 @@ class MainWindow(QMainWindow):
             self.lbl_msg.setText("已重做")
 
     def on_reset(self) -> None:
+        if self.current_stage == self.STAGE_PCD:
+            if self.pcd_doc is not None and self.pcd_doc.reset_to_original():
+                self.pcd_canvas_3d.fit_to_view()
+                self._refresh_pcd_stage_info()
+                self._update_pcd_live_preview()
+                self._update_ui_state()
+                self.lbl_msg.setText("已重置为原始点云")
+            return
         if self.doc is not None and self.doc.reset_to_original():
             self.canvas.refresh_pixmaps()
             self.canvas.update()
@@ -920,19 +1594,54 @@ class MainWindow(QMainWindow):
 
     def _update_ui_state(self) -> None:
         has_doc = self.doc is not None
-        self.act_save.setEnabled(has_doc)
-        self.act_save_as.setEnabled(has_doc)
-        self.act_undo.setEnabled(has_doc and self.doc.can_undo)
-        self.act_redo.setEnabled(has_doc and self.doc.can_redo)
-        self.act_reset.setEnabled(has_doc)
-        self.act_fit.setEnabled(has_doc)
-        self.btn_compare.setEnabled(has_doc)
+        has_pcd = self.pcd_doc is not None
+        in_pcd = self.current_stage == self.STAGE_PCD
+        in_ann = self.current_stage == self.STAGE_ANNOTATE
+
+        if in_pcd:
+            self.act_save.setEnabled(has_pcd)
+            self.act_save_as.setEnabled(False)
+            self.act_undo.setEnabled(has_pcd and self.pcd_doc.can_undo)
+            self.act_redo.setEnabled(has_pcd and self.pcd_doc.can_redo)
+            self.act_reset.setEnabled(has_pcd)
+            self.act_fit.setEnabled(has_pcd)
+        elif in_ann:
+            self.act_save.setEnabled(has_doc)
+            self.act_save_as.setEnabled(False)
+            self.act_undo.setEnabled(self.annotation_doc is not None and self.annotation_doc.can_undo)
+            self.act_redo.setEnabled(self.annotation_doc is not None and self.annotation_doc.can_redo)
+            self.act_reset.setEnabled(False)
+            self.act_fit.setEnabled(has_doc)
+        else:
+            self.act_save.setEnabled(has_doc)
+            self.act_save_as.setEnabled(has_doc)
+            self.act_undo.setEnabled(has_doc and self.doc.can_undo)
+            self.act_redo.setEnabled(has_doc and self.doc.can_redo)
+            self.act_reset.setEnabled(has_doc)
+            self.act_fit.setEnabled(has_doc)
+
+        self.btn_compare.setEnabled(has_doc and not in_ann and not in_pcd)
+        self.btn_next_to_annotate.setEnabled(has_doc)
+        self.annotation_panel.set_enabled_state(has_doc)
         for btn in self._mode_buttons.values():
             btn.setEnabled(has_doc)
 
-        if self.doc is not None:
-            name = (self.doc.yaml_path or self.doc.image_path or Path("未命名")).name
-            star = " *" if self.doc.dirty else ""
-            self.setWindowTitle(f"{name}{star} - 2D 栅格地图微调工具")
+        stage_label = {self.STAGE_PCD: "PCD 优化", self.STAGE_GRID: "栅格优化", self.STAGE_ANNOTATE: "栅格标注"}[
+            self.current_stage
+        ]
+        active_name = None
+        if in_pcd and self.pcd_doc is not None:
+            active_name = self.pcd_doc.source_path.name if self.pcd_doc.source_path else "点云"
+        elif self.doc is not None:
+            active_name = (self.doc.yaml_path or self.doc.image_path or Path("未命名")).name
+
+        is_dirty = (
+            (self.pcd_doc is not None and self.pcd_doc.dirty)
+            or (self.doc is not None and self.doc.dirty)
+            or (self.annotation_doc is not None and self.annotation_doc.dirty)
+        )
+        star = " *" if is_dirty else ""
+        if active_name:
+            self.setWindowTitle(f"{active_name}{star} [{stage_label}] - 地图优化与标注工具")
         else:
-            self.setWindowTitle("2D 栅格地图微调工具")
+            self.setWindowTitle(f"[{stage_label}] - 地图优化与标注工具")

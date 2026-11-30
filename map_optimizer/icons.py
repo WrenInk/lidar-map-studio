@@ -245,6 +245,62 @@ def make_icon(name: str, color: str = "#e2e8f0", size: int = 22) -> QIcon:
         p.drawLine(QPointF(s * 0.32, s * 0.38), QPointF(s * 0.50, s * 0.20))
         p.drawLine(QPointF(s * 0.68, s * 0.38), QPointF(s * 0.50, s * 0.20))
 
+    elif name == "goal":
+        # Solid RViz-style green arrow pointing up
+        p.setPen(QPen(QColor("#0f172a"), 1.2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.setBrush(QColor("#22c55e"))
+        arrow = QPolygonF(
+            [
+                QPointF(s * 0.42, s * 0.84),
+                QPointF(s * 0.42, s * 0.44),
+                QPointF(s * 0.24, s * 0.44),
+                QPointF(s * 0.50, s * 0.14),
+                QPointF(s * 0.76, s * 0.44),
+                QPointF(s * 0.58, s * 0.44),
+                QPointF(s * 0.58, s * 0.84),
+            ]
+        )
+        p.drawPolygon(arrow)
+
+    elif name == "keepout":
+        # Red prohibition circle with diagonal slash
+        p.setPen(QPen(QColor("#f87171"), 1.9, Qt.SolidLine, Qt.RoundCap))
+        p.drawEllipse(QPointF(s * 0.50, s * 0.50), s * 0.32, s * 0.32)
+        p.drawLine(QPointF(s * 0.28, s * 0.28), QPointF(s * 0.72, s * 0.72))
+
+    elif name == "speed":
+        # Amber speedometer arc + needle
+        p.setPen(QPen(QColor("#fbbf24"), 1.8, Qt.SolidLine, Qt.RoundCap))
+        rect = QRectF(s * 0.16, s * 0.24, s * 0.68, s * 0.68)
+        p.drawArc(rect, 0, 180 * 16)
+        p.drawLine(QPointF(s * 0.50, s * 0.58), QPointF(s * 0.70, s * 0.38))
+        p.setBrush(QColor("#fbbf24"))
+        p.drawEllipse(QPointF(s * 0.50, s * 0.58), s * 0.07, s * 0.07)
+
+    elif name == "eraser":
+        # Tilted eraser block
+        poly = QPolygonF(
+            [
+                QPointF(s * 0.20, s * 0.62),
+                QPointF(s * 0.56, s * 0.26),
+                QPointF(s * 0.80, s * 0.50),
+                QPointF(s * 0.52, s * 0.78),
+                QPointF(s * 0.34, s * 0.78),
+            ]
+        )
+        p.drawPolygon(poly)
+        p.drawLine(QPointF(s * 0.20, s * 0.78), QPointF(s * 0.82, s * 0.78))
+
+    elif name == "next_stage":
+        p.drawLine(QPointF(s * 0.22, s * 0.50), QPointF(s * 0.76, s * 0.50))
+        p.drawLine(QPointF(s * 0.56, s * 0.30), QPointF(s * 0.76, s * 0.50))
+        p.drawLine(QPointF(s * 0.56, s * 0.70), QPointF(s * 0.76, s * 0.50))
+
+    elif name == "prev_stage":
+        p.drawLine(QPointF(s * 0.78, s * 0.50), QPointF(s * 0.24, s * 0.50))
+        p.drawLine(QPointF(s * 0.44, s * 0.30), QPointF(s * 0.24, s * 0.50))
+        p.drawLine(QPointF(s * 0.44, s * 0.70), QPointF(s * 0.24, s * 0.50))
+
     p.end()
     return QIcon(pix)
 
