@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 import math
 from pathlib import Path
 import shutil
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -283,6 +283,135 @@ def flood_fill(
     return int(np.count_nonzero(mask))
 
 
+def paint_polygon(
+    grid: np.ndarray,
+    vertices: Sequence[Tuple[int, int]],
+    cell_value: np.int8,
+) -> int:
+    """In-place crisp integer-pixel polygon fill (zero anti-aliasing). Returns painted pixel count."""
+    if len(vertices) < 3:
+        return 0
+    h, w = grid.shape
+    pts = np.array([[int(round(c)), int(round(r))] for c, r in vertices], dtype=np.int32)
+    mask = np.zeros((h, w), dtype=np.uint8)
+    cv2.fillPoly(mask, [pts.reshape((-1, 1, 2))], 1, lineType=cv2.LINE_8)
+    filled = mask > 0
+    cnt = int(np.count_nonzero(filled))
+    if cnt > 0:
+        grid[filled] = np.int8(cell_value)
+    return cnt
+
+
+def restore_brush(
+    grid: np.ndarray,
+    original_grid: np.ndarray,
+    col: int,
+    row: int,
+    size: int,
+    shape: str = "square",
+) -> int:
+    """Restore pixels under the brush footprint from `original_grid` into `grid` (zero anti-aliasing)."""
+    if original_grid.shape != grid.shape:
+        raise ValueError("original_grid 尺寸与当前 grid 不一致")
+    h, w = grid.shape
+    dy, dx = brush_offsets(size, shape)
+    rs = int(row) + dy
+    cs = int(col) + dx
+    valid = (rs >= 0) & (rs < h) & (cs >= 0) & (cs < w)
+    vr, vc = rs[valid], cs[valid]
+    if vr.size == 0:
+        return 0
+    changed = int(np.count_nonzero(grid[vr, vc] != original_grid[vr, vc]))
+    grid[vr, vc] = original_grid[vr, vc]
+    return changed
+
+
+def restore_stroke(
+    grid: np.ndarray,
+    original_grid: np.ndarray,
+    c0: int,
+    r0: int,
+    c1: int,
+    r1: int,
+    size: int,
+    shape: str = "square",
+) -> int:
+    """Restore pixels along a Bresenham stroke from `original_grid` into `grid`."""
+    total = 0
+    for c, r in bresenham_line(c0, r0, c1, r1):
+        total += restore_brush(grid, original_grid, c, r, size, shape=shape)
+    return total
+
+
+def remove_isolated_grid_noise(
+    grid: np.ndarray,
+    max_area_px: int = 4,
+    replacement: np.int8 = CELL_FREE,
+) -> int:
+    """Remove 8-connected isolated CELL_OCCUPIED speckles with area <= max_area_px in-place.
+
+    Returns the number of modified pixels.
+    """
+    max_area = int(max_area_px)
+    if max_area <= 0:
+        return 0
+    occ = (grid == CELL_OCCUPIED).astype(np.uint8)
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(occ, connectivity=8)
+    if num_labels <= 1:
+        return 0
+    areas = stats[1:, cv2.CC_STAT_AREA]
+    small_labels = np.flatnonzero(areas <= max_area) + 1
+    if len(small_labels) == 0:
+        return 0
+    remove_lut = np.zeros(num_labels, dtype=bool)
+    remove_lut[small_labels] = True
+    mask = remove_lut[labels]
+    cnt = int(np.count_nonzero(mask))
+    if cnt > 0:
+        grid[mask] = np.int8(replacement)
+    return cnt
+
+
+def solidify_hollow_obstacles(
+    grid: np.ndarray,
+    max_hole_area_px: Optional[int] = 256,
+) -> int:
+    """Fill enclosed CELL_UNKNOWN / CELL_FREE cavities completely surrounded by CELL_OCCUPIED.
+
+    A 4-connected non-occupied component that does not touch any grid border is guaranteed
+    to be completely enclosed by CELL_OCCUPIED. If `max_hole_area_px` is given, only cavities
+    with area <= max_hole_area_px are filled (preserving large navigable rooms).
+    Returns the number of modified pixels.
+    """
+    h, w = grid.shape
+    non_occ = (grid != CELL_OCCUPIED).astype(np.uint8)
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(non_occ, connectivity=4)
+    if num_labels <= 1:
+        return 0
+
+    fill_lut = np.zeros(num_labels, dtype=bool)
+    for lbl in range(1, num_labels):
+        left = int(stats[lbl, cv2.CC_STAT_LEFT])
+        top = int(stats[lbl, cv2.CC_STAT_TOP])
+        comp_w = int(stats[lbl, cv2.CC_STAT_WIDTH])
+        comp_h = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+        area = int(stats[lbl, cv2.CC_STAT_AREA])
+        # Components touching the image border are exterior, not enclosed cavities
+        if left == 0 or top == 0 or (left + comp_w) >= w or (top + comp_h) >= h:
+            continue
+        if max_hole_area_px is not None and area > int(max_hole_area_px):
+            continue
+        fill_lut[lbl] = True
+
+    if not np.any(fill_lut):
+        return 0
+    mask = fill_lut[labels]
+    cnt = int(np.count_nonzero(mask))
+    if cnt > 0:
+        grid[mask] = CELL_OCCUPIED
+    return cnt
+
+
 def compute_clearance_map(grid: np.ndarray, resolution: float) -> np.ndarray:
     """Euclidean distance (in meters) from every cell to the nearest occupied cell."""
     non_occ = (grid != CELL_OCCUPIED).astype(np.uint8)
@@ -509,11 +638,13 @@ class MapDocument:
             raise ValueError("栅格地图必须为非空二维数组")
         self.grid: np.ndarray = arr.copy()
         self.original_grid: np.ndarray = arr.copy()
+        self._initial_original_grid: np.ndarray = arr.copy()
         self.metadata: MapMetadata = metadata.copy()
+        self._initial_origin: List[float] = list(self.metadata.origin)
         self.yaml_path: Optional[Path] = Path(yaml_path).resolve() if yaml_path else None
         self.image_path: Optional[Path] = Path(image_path).resolve() if image_path else None
-        self._undo_stack: List[np.ndarray] = []
-        self._redo_stack: List[np.ndarray] = []
+        self._undo_stack: List[Tuple[np.ndarray, List[float], Optional[np.ndarray]]] = []
+        self._redo_stack: List[Tuple[np.ndarray, List[float], Optional[np.ndarray]]] = []
         self.dirty: bool = False
 
     @property
@@ -647,11 +778,19 @@ class MapDocument:
         self.dirty = False
         return target_yaml, target_pgm, backups
 
-    def commit_change(self, before_grid: np.ndarray) -> bool:
-        """Record a completed stroke into undo history if pixels actually changed."""
-        if np.array_equal(before_grid, self.grid):
+    def commit_change(
+        self,
+        before_grid: np.ndarray,
+        before_origin: Optional[List[float]] = None,
+        before_original_grid: Optional[np.ndarray] = None,
+    ) -> bool:
+        """Record a completed edit into undo history if pixels or origin actually changed."""
+        prev_origin = list(before_origin) if before_origin is not None else list(self.metadata.origin)
+        origin_changed = not np.allclose(prev_origin, self.metadata.origin, atol=1e-12)
+        if np.array_equal(before_grid, self.grid) and not origin_changed:
             return False
-        self._undo_stack.append(before_grid.copy())
+        prev_orig = before_original_grid.copy() if before_original_grid is not None else None
+        self._undo_stack.append((before_grid.copy(), prev_origin, prev_orig))
         if len(self._undo_stack) > self.MAX_HISTORY:
             self._undo_stack.pop(0)
         self._redo_stack.clear()
@@ -661,25 +800,48 @@ class MapDocument:
     def undo(self) -> bool:
         if not self._undo_stack:
             return False
-        self._redo_stack.append(self.grid.copy())
-        self.grid = self._undo_stack.pop()
+        prev_grid, prev_origin, prev_orig = self._undo_stack.pop()
+        redo_orig = self.original_grid.copy() if prev_orig is not None else None
+        self._redo_stack.append((self.grid.copy(), list(self.metadata.origin), redo_orig))
+        self.grid = prev_grid
+        self.metadata.origin = list(prev_origin)
+        if prev_orig is not None:
+            self.original_grid = prev_orig
         self.dirty = True
         return True
 
     def redo(self) -> bool:
         if not self._redo_stack:
             return False
-        self._undo_stack.append(self.grid.copy())
-        self.grid = self._redo_stack.pop()
+        next_grid, next_origin, next_orig = self._redo_stack.pop()
+        undo_orig = self.original_grid.copy() if next_orig is not None else None
+        self._undo_stack.append((self.grid.copy(), list(self.metadata.origin), undo_orig))
+        self.grid = next_grid
+        self.metadata.origin = list(next_origin)
+        if next_orig is not None:
+            self.original_grid = next_orig
         self.dirty = True
         return True
 
     def reset_to_original(self) -> bool:
-        if np.array_equal(self.grid, self.original_grid):
+        origin_same = np.allclose(self.metadata.origin, self._initial_origin, atol=1e-12)
+        if np.array_equal(self.grid, self._initial_original_grid) and origin_same:
             return False
-        before = self.grid.copy()
-        self.grid = self.original_grid.copy()
-        return self.commit_change(before)
+        before_grid = self.grid.copy()
+        before_origin = list(self.metadata.origin)
+        before_orig = (
+            self.original_grid.copy()
+            if not np.array_equal(self.original_grid, self._initial_original_grid)
+            else None
+        )
+        self.grid = self._initial_original_grid.copy()
+        self.original_grid = self._initial_original_grid.copy()
+        self.metadata.origin = list(self._initial_origin)
+        return self.commit_change(
+            before_grid,
+            before_origin=before_origin,
+            before_original_grid=before_orig,
+        )
 
     def pixel_to_world(self, col: int, row: int) -> Tuple[float, float]:
         res = self.metadata.resolution
@@ -692,3 +854,66 @@ class MapDocument:
     def to_ros_grid(self) -> np.ndarray:
         """Return occupancy grid in ROS row-major order (y=0 at bottom)."""
         return np.flipud(self.grid)
+
+
+def crop_and_pad_grid(doc: MapDocument, pad_px: int = 10) -> bool:
+    """Trim outer CELL_UNKNOWN margins, add `pad_px` border, and recompute ROS metadata.origin.
+
+    Accurately preserves world coordinates of every retained pixel including non-zero yaw rotation,
+    and records the edit in `doc`'s undo stack. Returns True if the document changed.
+    """
+    known_mask = doc.grid != CELL_UNKNOWN
+    if not np.any(known_mask):
+        return False
+
+    rows = np.flatnonzero(np.any(known_mask, axis=1))
+    cols = np.flatnonzero(np.any(known_mask, axis=0))
+    r_min, r_max = int(rows[0]), int(rows[-1])
+    c_min, c_max = int(cols[0]), int(cols[-1])
+
+    pad = max(0, int(pad_px))
+    h_old, w_old = doc.grid.shape
+    sub_h = r_max - r_min + 1
+    sub_w = c_max - c_min + 1
+    h_new = sub_h + 2 * pad
+    w_new = sub_w + 2 * pad
+
+    new_grid = np.full((h_new, w_new), CELL_UNKNOWN, dtype=np.int8)
+    new_grid[pad : pad + sub_h, pad : pad + sub_w] = doc.grid[r_min : r_max + 1, c_min : c_max + 1]
+
+    new_orig = np.full((h_new, w_new), CELL_UNKNOWN, dtype=np.int8)
+    if doc.original_grid.shape == doc.grid.shape:
+        new_orig[pad : pad + sub_h, pad : pad + sub_w] = doc.original_grid[
+            r_min : r_max + 1, c_min : c_max + 1
+        ]
+    else:
+        new_orig[:, :] = new_grid
+
+    res = float(doc.metadata.resolution)
+    ox_old, oy_old, yaw = [float(v) for v in doc.metadata.origin]
+    dlx = float(c_min - pad) * res
+    dly = float(h_old - 1 - r_max - pad) * res
+    c_yaw, s_yaw = math.cos(yaw), math.sin(yaw)
+    ox_new = ox_old + c_yaw * dlx - s_yaw * dly
+    oy_new = oy_old + s_yaw * dlx + c_yaw * dly
+    new_origin = [ox_new, oy_new, yaw]
+
+    if (
+        new_grid.shape == doc.grid.shape
+        and np.array_equal(new_grid, doc.grid)
+        and np.allclose(new_origin, doc.metadata.origin, atol=1e-12)
+    ):
+        return False
+
+    before_grid = doc.grid.copy()
+    before_origin = list(doc.metadata.origin)
+    before_orig = doc.original_grid.copy()
+
+    doc.grid = new_grid
+    doc.original_grid = new_orig
+    doc.metadata.origin = new_origin
+    return doc.commit_change(
+        before_grid,
+        before_origin=before_origin,
+        before_original_grid=before_orig,
+    )

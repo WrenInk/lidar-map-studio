@@ -36,7 +36,16 @@ from .annotation_panel import AnnotationPanel
 from .canvas import MapCanvas
 from .drawer_stack import SlidingStackedWidget
 from .icons import make_icon, make_swatch_icon
-from .map_model import CELL_FREE, CELL_OCCUPIED, CELL_UNKNOWN, MapDocument, load_pcd_xyz
+from .map_model import (
+    CELL_FREE,
+    CELL_OCCUPIED,
+    CELL_UNKNOWN,
+    MapDocument,
+    crop_and_pad_grid,
+    load_pcd_xyz,
+    remove_isolated_grid_noise,
+    solidify_hollow_obstacles,
+)
 from .pcd_canvas_3d import Pcd3DCanvas
 from .pcd_controls import PcdCompactPanel
 from .pcd_model import (
@@ -349,22 +358,30 @@ class MainWindow(QMainWindow):
         self.tool_group = QButtonGroup(self)
         self.tool_group.setExclusive(True)
 
-        # 1. Painting Tools (single aligned 3-cell row: Brush | Rect | Fill)
-        s_lay.addWidget(self._section_label("绘制工具"))
-        paint_row = QHBoxLayout()
-        paint_row.setSpacing(5)
-        for tid, icon_name, tip in [
-            ("brush", "brush", "画笔 (B)：左键涂抹像素，按住 Shift 拖拽拉直线"),
-            ("rect", "rect", "矩形 (R)：左键拖拽填充矩形"),
-            ("fill", "fill", "区域填充 (G)：点击连通色块整体替换"),
+        # 1. Painting & Auxiliary Tools (2 compact 3-cell rows)
+        s_lay.addWidget(self._section_label("绘制与辅助工具"))
+        for row_items in [
+            [
+                ("brush", "brush", "画笔 (B)：左键涂抹像素，按住 Shift 拖拽拉直线"),
+                ("rect", "rect", "矩形 (R)：左键拖拽填充矩形"),
+                ("polygon", "polygon", "多边形填充 (L)：左键加顶点，双击/Enter 填充，Esc 取消"),
+            ],
+            [
+                ("fill", "fill", "区域填充 (G)：点击连通色块整体替换"),
+                ("restore", "restore", "局部恢复原图 (E)：涂抹刷回导入时的原始像素"),
+                ("measure", "measure", "测距尺 (M)：左键拖拽测真实距离 (Esc 清除)"),
+            ],
         ]:
-            btn = self._icon_btn(icon_name, tip, checkable=True, size=34)
-            btn.clicked.connect(lambda checked, t=tid: self.select_tool(t))
-            self.tool_group.addButton(btn)
-            self._tool_buttons[tid] = btn
-            paint_row.addWidget(btn)
+            t_row = QHBoxLayout()
+            t_row.setSpacing(5)
+            for tid, icon_name, tip in row_items:
+                btn = self._icon_btn(icon_name, tip, checkable=True, size=32)
+                btn.clicked.connect(lambda checked, t=tid: self.select_tool(t))
+                self.tool_group.addButton(btn)
+                self._tool_buttons[tid] = btn
+                t_row.addWidget(btn)
+            s_lay.addLayout(t_row)
         self._tool_buttons["brush"].setChecked(True)
-        s_lay.addLayout(paint_row)
 
         # 2. Color Swatches (single aligned 3-cell row: Black | Gray | White)
         s_lay.addWidget(self._section_label("栅格颜色"))
@@ -409,13 +426,35 @@ class MainWindow(QMainWindow):
         s_lay.addLayout(sz_top)
         self._apply_slider_color(CELL_FREE)
 
-        # 4. Ruler tool placed cleanly below
-        s_lay.addWidget(self._section_label("测距"))
-        btn_ruler = self._icon_btn("measure", "测距尺 (M)：左键拖拽测真实距离 (Esc 清除)", checkable=True, size=32)
-        btn_ruler.clicked.connect(lambda: self.select_tool("measure"))
-        self.tool_group.addButton(btn_ruler)
-        self._tool_buttons["measure"] = btn_ruler
-        s_lay.addWidget(btn_ruler)
+        # 4. Semi-Auto 2D Grid Cleanup (single aligned 3-cell row)
+        s_lay.addWidget(self._section_label("一键清理"))
+        clean_row = QHBoxLayout()
+        clean_row.setSpacing(5)
+        self.btn_denoise = self._icon_btn(
+            "denoise",
+            "去孤立噪点：清除面积 ≤ 4px 的离散黑点（8连通，可撤销）",
+            checkable=False,
+            size=32,
+        )
+        self.btn_denoise.clicked.connect(self.on_remove_isolated_noise)
+        self.btn_solidify = self._icon_btn(
+            "solidify",
+            "空心障碍物实心化：填充被黑墙完全包围的内部空洞（可撤销）",
+            checkable=False,
+            size=32,
+        )
+        self.btn_solidify.clicked.connect(self.on_solidify_hollow_obstacles)
+        self.btn_crop_pad = self._icon_btn(
+            "crop_pad",
+            "保坐标裁剪与扩边：裁去多余灰边、补 10px 边距并精确重算 origin（可撤销）",
+            checkable=False,
+            size=32,
+        )
+        self.btn_crop_pad.clicked.connect(self.on_crop_and_pad)
+        clean_row.addWidget(self.btn_denoise)
+        clean_row.addWidget(self.btn_solidify)
+        clean_row.addWidget(self.btn_crop_pad)
+        s_lay.addLayout(clean_row)
 
         s_lay.addWidget(self._sep())
 
@@ -563,7 +602,9 @@ class MainWindow(QMainWindow):
     def _bind_shortcuts(self) -> None:
         QShortcut(QKeySequence("B"), self, activated=lambda: self.select_tool("brush"))
         QShortcut(QKeySequence("R"), self, activated=lambda: self.select_tool("rect"))
+        QShortcut(QKeySequence("L"), self, activated=lambda: self.select_tool("polygon"))
         QShortcut(QKeySequence("G"), self, activated=lambda: self.select_tool("fill"))
+        QShortcut(QKeySequence("E"), self, activated=lambda: self.select_tool("restore"))
         QShortcut(QKeySequence("M"), self, activated=lambda: self.select_tool("measure"))
         QShortcut(QKeySequence("1"), self, activated=lambda: self.select_color(CELL_OCCUPIED))
         QShortcut(QKeySequence("2"), self, activated=lambda: self.select_color(CELL_UNKNOWN))
@@ -1352,10 +1393,62 @@ class MainWindow(QMainWindow):
         tip = {
             "brush": "画笔 (B)：左键涂抹，按住 Shift 拖拽拉直线",
             "rect": "矩形 (R)：左键拖拽填充矩形",
+            "polygon": "多边形填充 (L)：左键加顶点，双击/Enter 填充，Esc 取消",
             "fill": "区域填充 (G)：点击连通色块整体替换",
+            "restore": "局部恢复原图 (E)：左键涂抹刷回原始像素，按住 Shift 直线恢复",
             "measure": "测距尺 (M)：左键拖拽测距（Esc 清除）",
         }.get(tool_id, "")
         self.lbl_msg.setText(tip)
+
+    def on_remove_isolated_noise(self, max_area_px: int = 4) -> int:
+        if self.doc is None:
+            return 0
+        before = self.doc.grid.copy()
+        removed = remove_isolated_grid_noise(
+            self.doc.grid, max_area_px=max_area_px, replacement=CELL_FREE
+        )
+        if removed > 0 and self.doc.commit_change(before):
+            self.canvas.refresh_pixmaps()
+            self.canvas.update()
+            self._update_ui_state()
+            self.lbl_msg.setText(f"去孤立噪点：已清除 {removed} 像素（未保存）")
+        else:
+            self.lbl_msg.setText("去孤立噪点：未检测到孤立噪点")
+        return removed
+
+    def on_solidify_hollow_obstacles(self) -> int:
+        if self.doc is None:
+            return 0
+        before = self.doc.grid.copy()
+        filled = solidify_hollow_obstacles(self.doc.grid)
+        if filled > 0 and self.doc.commit_change(before):
+            self.canvas.refresh_pixmaps()
+            self.canvas.update()
+            self._update_ui_state()
+            self.lbl_msg.setText(f"空心障碍物实心化：已填充 {filled} 像素（未保存）")
+        else:
+            self.lbl_msg.setText("空心障碍物实心化：未检测到内部空洞")
+        return filled
+
+    def on_crop_and_pad(self, pad_px: int = 10) -> bool:
+        if self.doc is None:
+            return False
+        old_w, old_h = self.doc.width, self.doc.height
+        changed = crop_and_pad_grid(self.doc, pad_px=pad_px)
+        if changed:
+            self.canvas.refresh_after_geometry_change(fit=True)
+            self._update_ui_state()
+            ox, oy, yaw = self.doc.metadata.origin
+            self.lbl_coord.setText(
+                f"尺寸: {self.doc.width}×{self.doc.height} px | 分辨率: {self.doc.metadata.resolution} m/px"
+            )
+            self.lbl_msg.setText(
+                f"保坐标裁剪扩边：{old_w}×{old_h} → {self.doc.width}×{self.doc.height} px | "
+                f"origin=[{ox:+.3f}, {oy:+.3f}, {yaw:+.3f}]"
+            )
+        else:
+            self.lbl_msg.setText("保坐标裁剪扩边：当前边距已是最优，无需调整")
+        return changed
 
     def _apply_slider_color(self, value: int) -> None:
         v = int(value)
@@ -1526,11 +1619,20 @@ class MainWindow(QMainWindow):
                 self._update_ui_state()
                 self.lbl_msg.setText("已撤销标注")
             return
-        if self.doc is not None and self.doc.undo():
-            self.canvas.refresh_pixmaps()
-            self.canvas.update()
-            self._update_ui_state()
-            self.lbl_msg.setText("已撤销")
+        if self.doc is not None:
+            old_shape = self.doc.shape
+            old_origin = list(self.doc.metadata.origin)
+            if self.doc.undo():
+                if self.doc.shape != old_shape or self.doc.metadata.origin != old_origin:
+                    self.canvas.refresh_after_geometry_change(fit=(self.doc.shape != old_shape))
+                    self.lbl_coord.setText(
+                        f"尺寸: {self.doc.width}×{self.doc.height} px | 分辨率: {self.doc.metadata.resolution} m/px"
+                    )
+                else:
+                    self.canvas.refresh_pixmaps()
+                    self.canvas.update()
+                self._update_ui_state()
+                self.lbl_msg.setText("已撤销")
 
     def on_redo(self) -> None:
         if self.current_stage == self.STAGE_PCD:
@@ -1549,11 +1651,20 @@ class MainWindow(QMainWindow):
                 self._update_ui_state()
                 self.lbl_msg.setText("已重做标注")
             return
-        if self.doc is not None and self.doc.redo():
-            self.canvas.refresh_pixmaps()
-            self.canvas.update()
-            self._update_ui_state()
-            self.lbl_msg.setText("已重做")
+        if self.doc is not None:
+            old_shape = self.doc.shape
+            old_origin = list(self.doc.metadata.origin)
+            if self.doc.redo():
+                if self.doc.shape != old_shape or self.doc.metadata.origin != old_origin:
+                    self.canvas.refresh_after_geometry_change(fit=(self.doc.shape != old_shape))
+                    self.lbl_coord.setText(
+                        f"尺寸: {self.doc.width}×{self.doc.height} px | 分辨率: {self.doc.metadata.resolution} m/px"
+                    )
+                else:
+                    self.canvas.refresh_pixmaps()
+                    self.canvas.update()
+                self._update_ui_state()
+                self.lbl_msg.setText("已重做")
 
     def on_reset(self) -> None:
         if self.current_stage == self.STAGE_PCD:
@@ -1564,11 +1675,20 @@ class MainWindow(QMainWindow):
                 self._update_ui_state()
                 self.lbl_msg.setText("已重置为原始点云")
             return
-        if self.doc is not None and self.doc.reset_to_original():
-            self.canvas.refresh_pixmaps()
-            self.canvas.update()
-            self._update_ui_state()
-            self.lbl_msg.setText("已重置为原图")
+        if self.doc is not None:
+            old_shape = self.doc.shape
+            old_origin = list(self.doc.metadata.origin)
+            if self.doc.reset_to_original():
+                if self.doc.shape != old_shape or self.doc.metadata.origin != old_origin:
+                    self.canvas.refresh_after_geometry_change(fit=(self.doc.shape != old_shape))
+                    self.lbl_coord.setText(
+                        f"尺寸: {self.doc.width}×{self.doc.height} px | 分辨率: {self.doc.metadata.resolution} m/px"
+                    )
+                else:
+                    self.canvas.refresh_pixmaps()
+                    self.canvas.update()
+                self._update_ui_state()
+                self.lbl_msg.setText("已重置为原图")
 
     def _on_document_changed(self, msg: str) -> None:
         self._update_ui_state()
@@ -1622,6 +1742,9 @@ class MainWindow(QMainWindow):
 
         self.btn_compare.setEnabled(has_doc and not in_ann and not in_pcd)
         self.btn_next_to_annotate.setEnabled(has_doc)
+        self.btn_denoise.setEnabled(has_doc)
+        self.btn_solidify.setEnabled(has_doc)
+        self.btn_crop_pad.setEnabled(has_doc)
         self.annotation_panel.set_enabled_state(has_doc)
         for btn in self._mode_buttons.values():
             btn.setEnabled(has_doc)

@@ -301,6 +301,71 @@ def make_icon(name: str, color: str = "#e2e8f0", size: int = 22) -> QIcon:
         p.drawLine(QPointF(s * 0.44, s * 0.30), QPointF(s * 0.24, s * 0.50))
         p.drawLine(QPointF(s * 0.44, s * 0.70), QPointF(s * 0.24, s * 0.50))
 
+    elif name == "polygon":
+        pts = [
+            QPointF(s * 0.24, s * 0.28),
+            QPointF(s * 0.72, s * 0.20),
+            QPointF(s * 0.82, s * 0.62),
+            QPointF(s * 0.48, s * 0.82),
+            QPointF(s * 0.18, s * 0.60),
+        ]
+        p.setBrush(QColor(fg.red(), fg.green(), fg.blue(), 45))
+        p.drawPolygon(QPolygonF(pts))
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#38bdf8"))
+        for pt in pts:
+            p.drawEllipse(pt, s * 0.065, s * 0.065)
+
+    elif name == "restore":
+        # Brush with amber restore arc
+        p.setPen(QPen(QColor("#fbbf24"), 1.7, Qt.SolidLine, Qt.RoundCap))
+        p.drawArc(QRectF(s * 0.16, s * 0.16, s * 0.68, s * 0.68), 40 * 16, 230 * 16)
+        p.drawLine(QPointF(s * 0.24, s * 0.22), QPointF(s * 0.17, s * 0.36))
+        p.drawLine(QPointF(s * 0.32, s * 0.32), QPointF(s * 0.17, s * 0.36))
+        p.setPen(pen)
+        p.drawLine(QPointF(s * 0.76, s * 0.40), QPointF(s * 0.50, s * 0.66))
+        p.setPen(Qt.NoPen)
+        p.setBrush(fg)
+        p.drawEllipse(QPointF(s * 0.46, s * 0.70), s * 0.09, s * 0.09)
+
+    elif name == "denoise":
+        # 4-point sparkle + cleared speckles
+        star = QPainterPath()
+        cx, cy = s * 0.54, s * 0.46
+        r_out, r_in = s * 0.30, s * 0.10
+        star.moveTo(cx, cy - r_out)
+        star.lineTo(cx + r_in, cy - r_in)
+        star.lineTo(cx + r_out, cy)
+        star.lineTo(cx + r_in, cy + r_in)
+        star.lineTo(cx, cy + r_out)
+        star.lineTo(cx - r_in, cy + r_in)
+        star.lineTo(cx - r_out, cy)
+        star.lineTo(cx - r_in, cy - r_in)
+        star.closeSubpath()
+        p.setPen(QPen(QColor("#38bdf8"), 1.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.setBrush(QColor(56, 189, 248, 80))
+        p.drawPath(star)
+        p.setPen(Qt.NoPen)
+        p.setBrush(fg)
+        for dx, dy in ((0.22, 0.74), (0.34, 0.80), (0.20, 0.26)):
+            p.drawEllipse(QPointF(s * dx, s * dy), s * 0.055, s * 0.055)
+
+    elif name == "solidify":
+        # Hollow square being solidified
+        p.setPen(QPen(fg, 1.8))
+        p.setBrush(QColor(fg.red(), fg.green(), fg.blue(), 190))
+        p.drawRoundedRect(QRectF(s * 0.20, s * 0.20, s * 0.60, s * 0.60), 2.0, 2.0)
+        p.setPen(QPen(QColor("#22c55e"), 2.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.drawLine(QPointF(s * 0.36, s * 0.52), QPointF(s * 0.47, s * 0.63))
+        p.drawLine(QPointF(s * 0.47, s * 0.63), QPointF(s * 0.66, s * 0.39))
+
+    elif name == "crop_pad":
+        # Classic overlapping crop corners
+        p.drawLine(QPointF(s * 0.28, s * 0.16), QPointF(s * 0.28, s * 0.72))
+        p.drawLine(QPointF(s * 0.28, s * 0.72), QPointF(s * 0.84, s * 0.72))
+        p.drawLine(QPointF(s * 0.16, s * 0.28), QPointF(s * 0.72, s * 0.28))
+        p.drawLine(QPointF(s * 0.72, s * 0.28), QPointF(s * 0.72, s * 0.84))
+
     p.end()
     return QIcon(pix)
 

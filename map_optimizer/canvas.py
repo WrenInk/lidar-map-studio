@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -33,9 +33,12 @@ from .map_model import (
     compute_clearance_map,
     flood_fill,
     paint_brush,
+    paint_polygon,
     paint_rect,
     paint_stroke,
     project_pcd_to_grid,
+    restore_brush,
+    restore_stroke,
 )
 from .pcd_model import (
     PcdDocument,
@@ -70,7 +73,7 @@ class MapCanvas(QWidget):
         self.pan_y: float = 20.0
 
         # Active tool & brush settings
-        self.tool: str = "brush"          # "brush" | "rect" | "fill" | "measure"
+        self.tool: str = "brush"          # "brush" | "rect" | "polygon" | "fill" | "restore" | "measure"
         self.paint_value: np.int8 = CELL_FREE
         self.brush_size: int = 3
         self.brush_shape: str = "square"  # "square" | "circle"
@@ -112,6 +115,7 @@ class MapCanvas(QWidget):
         self._drag_start_px: Optional[Tuple[int, int]] = None
         self._drag_cur_px: Optional[Tuple[int, int]] = None
         self._is_shift_line: bool = False
+        self._poly_vertices: List[Tuple[int, int]] = []
         # Keep the last ruler segment visible after mouse release for comfortable reading
         self._measure_line: Optional[Tuple[Tuple[int, int], Tuple[int, int]]] = None
 
@@ -181,11 +185,28 @@ class MapCanvas(QWidget):
         self._drag_start_px = None
         self._drag_cur_px = None
         self._is_shift_line = False
+        self._poly_vertices = []
         self._measure_line = None
         self._empty_box.setVisible(doc is None)
         self._rebuild_pcd_projection(rebuild_full_bounds=True)
         self.refresh_pixmaps(rebuild_original=True)
         if fit and doc is not None:
+            self.fit_to_view()
+        self.update()
+
+    def refresh_after_geometry_change(self, fit: bool = True) -> None:
+        """Refresh pixmaps and PCD projection after grid resize/crop or origin change."""
+        self._is_painting = False
+        self._stroke_before = None
+        self._last_px = None
+        self._drag_start_px = None
+        self._drag_cur_px = None
+        self._is_shift_line = False
+        self._poly_vertices = []
+        self._measure_line = None
+        self._rebuild_pcd_projection(rebuild_full_bounds=True)
+        self.refresh_pixmaps(rebuild_original=True)
+        if fit and self.doc is not None:
             self.fit_to_view()
         self.update()
 
@@ -277,9 +298,32 @@ class MapCanvas(QWidget):
         self._drag_start_px = None
         self._drag_cur_px = None
         self._is_shift_line = False
+        self._poly_vertices = []
         if tool != "measure":
             self._measure_line = None
         self.update()
+
+    def _commit_polygon(self) -> bool:
+        if self.doc is None or len(self._poly_vertices) < 3:
+            self._poly_vertices = []
+            self.update()
+            return False
+        verts = list(self._poly_vertices)
+        self._poly_vertices = []
+        before = self.doc.grid.copy()
+        cnt = paint_polygon(self.doc.grid, verts, self.paint_value)
+        if cnt > 0 and self.doc.commit_change(before):
+            self.refresh_pixmaps()
+            self.update()
+            self.documentChanged.emit(f"多边形填充: 修改 {cnt} 像素")
+            return True
+        self.update()
+        return False
+
+    def _cancel_polygon(self) -> None:
+        if self._poly_vertices:
+            self._poly_vertices = []
+            self.update()
 
     def set_paint_value(self, value: np.int8) -> None:
         self.paint_value = np.int8(value)
@@ -311,6 +355,7 @@ class MapCanvas(QWidget):
         self._drag_start_px = None
         self._drag_cur_px = None
         self._is_shift_line = False
+        self._poly_vertices = []
         self._goal_drag_start_px = None
         self._goal_drag_cur_px = None
         self._pcd_drag_start_w = None
@@ -461,6 +506,7 @@ class MapCanvas(QWidget):
         self._drag_start_px = None
         self._drag_cur_px = None
         self._is_shift_line = False
+        self._poly_vertices = []
         self._goal_drag_start_px = None
         self._goal_drag_cur_px = None
         self.update()
@@ -725,25 +771,53 @@ class MapCanvas(QWidget):
     def _draw_tool_previews(self, painter: QPainter) -> None:
         assert self.doc is not None
 
-        # Brush exact pixel footprint under cursor
-        if self.tool == "brush" and self._hover_px is not None and not self._is_shift_line:
+        # Brush / Restore-Original exact pixel footprint under cursor
+        if self.tool in ("brush", "restore") and self._hover_px is not None and not self._is_shift_line:
             self._draw_brush_preview(painter, *self._hover_px)
 
-        # Shift + Brush straight-line live preview
+        # Shift + Brush / Restore straight-line live preview
         if self._is_shift_line and self._drag_start_px is not None and self._drag_cur_px is not None:
             c0, r0 = self._drag_start_px
             c1, r1 = self._drag_cur_px
             p0 = self.pixel_to_widget(c0 + 0.5, r0 + 0.5)
             p1 = self.pixel_to_widget(c1 + 0.5, r1 + 0.5)
             pen_w = max(2.0, self.brush_size * self.zoom)
-            painter.setPen(QPen(QColor(56, 189, 248, 120), pen_w, Qt.SolidLine, Qt.FlatCap))
+            line_col = QColor(251, 191, 36) if self.tool == "restore" else QColor(56, 189, 248)
+            tint = QColor(line_col)
+            tint.setAlpha(120)
+            painter.setPen(QPen(tint, pen_w, Qt.SolidLine, Qt.FlatCap))
             painter.drawLine(p0, p1)
-            painter.setPen(QPen(QColor(56, 189, 248), 1.8, Qt.DashLine))
+            painter.setPen(QPen(line_col, 1.8, Qt.DashLine))
             painter.drawLine(p0, p1)
             dist_px = math.hypot(c1 - c0, r1 - r0)
             dist_m = dist_px * self.doc.metadata.resolution
             mid = QPointF((p0.x() + p1.x()) * 0.5 + 8.0, (p0.y() + p1.y()) * 0.5 - 24.0)
-            self._draw_pill_label(painter, mid, f"直线 {dist_m:.2f}m ({dist_px:.0f}px)")
+            tag = "恢复直线" if self.tool == "restore" else "直线"
+            self._draw_pill_label(painter, mid, f"{tag} {dist_m:.2f}m ({dist_px:.0f}px)")
+
+        # Polygon interactive vertices + rubber-band preview
+        if self.tool == "polygon" and self._poly_vertices:
+            pts = [self.pixel_to_widget(vc + 0.5, vr + 0.5) for vc, vr in self._poly_vertices]
+            preview_pts = list(pts)
+            if self._hover_px is not None:
+                hc, hr = self._hover_px
+                preview_pts.append(self.pixel_to_widget(hc + 0.5, hr + 0.5))
+            if len(preview_pts) >= 3:
+                painter.setBrush(QColor(56, 189, 248, 50))
+                painter.setPen(QPen(QColor(56, 189, 248), 2.0, Qt.DashLine))
+                painter.drawPolygon(QPolygonF(preview_pts))
+            elif len(preview_pts) == 2:
+                painter.setPen(QPen(QColor(56, 189, 248), 2.0, Qt.DashLine))
+                painter.drawLine(preview_pts[0], preview_pts[1])
+            for idx, pt in enumerate(pts):
+                painter.setPen(QPen(QColor(15, 23, 42), 1.4))
+                painter.setBrush(QColor(74, 222, 128) if idx == 0 else QColor(56, 189, 248))
+                painter.drawEllipse(pt, 4.2, 4.2)
+            self._draw_pill_label(
+                painter,
+                QPointF(16, 16),
+                f"多边形 ({len(self._poly_vertices)} 点) · 双击/Enter 填充 · Esc 取消",
+            )
 
         # Single-cell highlight for flood fill target
         if self.tool == "fill" and self._hover_px is not None:
@@ -805,12 +879,16 @@ class MapCanvas(QWidget):
         assert self.doc is not None
         if not (0 <= col < self.doc.width and 0 <= row < self.doc.height):
             return
-        pen_color = QColor(56, 189, 248)
-        fill_color = {
-            int(CELL_OCCUPIED): QColor(20, 20, 20, 110),
-            int(CELL_UNKNOWN): QColor(185, 185, 185, 130),
-            int(CELL_FREE): QColor(255, 255, 255, 130),
-        }.get(int(self.paint_value), QColor(56, 189, 248, 80))
+        if self.tool == "restore":
+            pen_color = QColor(251, 191, 36)
+            fill_color = QColor(251, 191, 36, 75)
+        else:
+            pen_color = QColor(56, 189, 248)
+            fill_color = {
+                int(CELL_OCCUPIED): QColor(20, 20, 20, 110),
+                int(CELL_UNKNOWN): QColor(185, 185, 185, 130),
+                int(CELL_FREE): QColor(255, 255, 255, 130),
+            }.get(int(self.paint_value), QColor(56, 189, 248, 80))
 
         dy, dx = brush_offsets(self.brush_size, self.brush_shape)
         if self.brush_size <= 9:
@@ -1179,8 +1257,24 @@ class MapCanvas(QWidget):
             self._measure_line = None
             self.measureUpdated.emit("")
             self.update()
+        elif event.key() == Qt.Key_Escape and self.stage == "grid_edit" and self.tool == "polygon":
+            self._cancel_polygon()
+        elif event.key() in (Qt.Key_Return, Qt.Key_Enter) and self.stage == "grid_edit" and self.tool == "polygon":
+            self._commit_polygon()
         else:
             super().keyPressEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        if (
+            self.stage == "grid_edit"
+            and self.doc is not None
+            and self.tool == "polygon"
+            and event.button() == Qt.LeftButton
+            and not self.show_original
+        ):
+            self._commit_polygon()
+            return
+        super().mouseDoubleClickEvent(event)
 
     def keyReleaseEvent(self, event) -> None:
         if event.key() == Qt.Key_Space:
@@ -1265,7 +1359,7 @@ class MapCanvas(QWidget):
                     self.update()
             return
 
-        if self.tool == "brush":
+        if self.tool in ("brush", "restore"):
             if event.modifiers() & Qt.ShiftModifier:
                 self._is_shift_line = True
                 self._drag_start_px = (c, r)
@@ -1275,9 +1369,30 @@ class MapCanvas(QWidget):
                 self._is_painting = True
                 self._stroke_before = self.doc.grid.copy()
                 self._last_px = (c, r)
-                paint_brush(self.doc.grid, c, r, self.brush_size, self.paint_value, shape=self.brush_shape)
+                if self.tool == "restore":
+                    restore_brush(
+                        self.doc.grid,
+                        self.doc.original_grid,
+                        c,
+                        r,
+                        self.brush_size,
+                        shape=self.brush_shape,
+                    )
+                else:
+                    paint_brush(
+                        self.doc.grid,
+                        c,
+                        r,
+                        self.brush_size,
+                        self.paint_value,
+                        shape=self.brush_shape,
+                    )
                 self.refresh_pixmaps(fast_drag=True)
                 self.update()
+        elif self.tool == "polygon":
+            if not self._poly_vertices or self._poly_vertices[-1] != (c, r):
+                self._poly_vertices.append((c, r))
+            self.update()
         elif self.tool == "fill":
             before = self.doc.grid.copy()
             cnt = flood_fill(self.doc.grid, c, r, self.paint_value, connectivity=4)
@@ -1356,16 +1471,28 @@ class MapCanvas(QWidget):
 
         if self._is_painting and self._last_px is not None:
             lc, lr = self._last_px
-            paint_stroke(
-                self.doc.grid,
-                lc,
-                lr,
-                c,
-                r,
-                self.brush_size,
-                self.paint_value,
-                shape=self.brush_shape,
-            )
+            if self.tool == "restore":
+                restore_stroke(
+                    self.doc.grid,
+                    self.doc.original_grid,
+                    lc,
+                    lr,
+                    c,
+                    r,
+                    self.brush_size,
+                    shape=self.brush_shape,
+                )
+            else:
+                paint_stroke(
+                    self.doc.grid,
+                    lc,
+                    lr,
+                    c,
+                    r,
+                    self.brush_size,
+                    self.paint_value,
+                    shape=self.brush_shape,
+                )
             self._last_px = (c, r)
             self.refresh_pixmaps(fast_drag=True)
         elif self._drag_start_px is not None:
@@ -1494,7 +1621,8 @@ class MapCanvas(QWidget):
             self.refresh_pixmaps(fast_drag=False)
             self.update()
             if changed:
-                self.documentChanged.emit("画笔已修改（未保存）")
+                msg = "局部恢复原图（未保存）" if self.tool == "restore" else "画笔已修改（未保存）"
+                self.documentChanged.emit(msg)
             return
 
         if self._drag_start_px is not None and self._drag_cur_px is not None:
@@ -1507,19 +1635,34 @@ class MapCanvas(QWidget):
 
             if was_shift_line:
                 before = self.doc.grid.copy()
-                paint_stroke(
-                    self.doc.grid,
-                    c0,
-                    r0,
-                    c1,
-                    r1,
-                    self.brush_size,
-                    self.paint_value,
-                    shape=self.brush_shape,
-                )
-                if self.doc.commit_change(before):
-                    self.refresh_pixmaps()
-                    self.documentChanged.emit("画笔直线已绘制（未保存）")
+                if self.tool == "restore":
+                    restore_stroke(
+                        self.doc.grid,
+                        self.doc.original_grid,
+                        c0,
+                        r0,
+                        c1,
+                        r1,
+                        self.brush_size,
+                        shape=self.brush_shape,
+                    )
+                    if self.doc.commit_change(before):
+                        self.refresh_pixmaps()
+                        self.documentChanged.emit("直线局部恢复原图（未保存）")
+                else:
+                    paint_stroke(
+                        self.doc.grid,
+                        c0,
+                        r0,
+                        c1,
+                        r1,
+                        self.brush_size,
+                        self.paint_value,
+                        shape=self.brush_shape,
+                    )
+                    if self.doc.commit_change(before):
+                        self.refresh_pixmaps()
+                        self.documentChanged.emit("画笔直线已绘制（未保存）")
             elif self.tool == "rect":
                 before = self.doc.grid.copy()
                 cnt = paint_rect(self.doc.grid, c0, r0, c1, r1, self.paint_value)
