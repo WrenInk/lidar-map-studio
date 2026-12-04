@@ -366,6 +366,26 @@ def make_icon(name: str, color: str = "#e2e8f0", size: int = 22) -> QIcon:
         p.drawLine(QPointF(s * 0.16, s * 0.28), QPointF(s * 0.72, s * 0.28))
         p.drawLine(QPointF(s * 0.72, s * 0.28), QPointF(s * 0.72, s * 0.84))
 
+    elif name == "sun":
+        cx, cy = s * 0.50, s * 0.50
+        p.setPen(QPen(QColor("#f59e0b"), 1.8, Qt.SolidLine, Qt.RoundCap))
+        p.drawEllipse(QPointF(cx, cy), s * 0.18, s * 0.18)
+        for k in range(8):
+            ang = math.radians(k * 45.0)
+            p.drawLine(
+                QPointF(cx + math.cos(ang) * s * 0.27, cy + math.sin(ang) * s * 0.27),
+                QPointF(cx + math.cos(ang) * s * 0.37, cy + math.sin(ang) * s * 0.37),
+            )
+
+    elif name == "moon":
+        p.setPen(QPen(QColor("#3b82f6"), 1.8, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        path = QPainterPath()
+        path.moveTo(s * 0.62, s * 0.20)
+        path.cubicTo(s * 0.34, s * 0.22, s * 0.22, s * 0.48, s * 0.34, s * 0.70)
+        path.cubicTo(s * 0.46, s * 0.88, s * 0.72, s * 0.84, s * 0.80, s * 0.66)
+        path.cubicTo(s * 0.58, s * 0.68, s * 0.48, s * 0.44, s * 0.62, s * 0.20)
+        p.drawPath(path)
+
     p.end()
     return QIcon(pix)
 

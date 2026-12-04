@@ -6,7 +6,7 @@ import math
 from pathlib import Path
 from typing import Dict, Optional
 
-from PyQt5.QtCore import QEvent, QSize, Qt, QTimer
+from PyQt5.QtCore import QEvent, QSettings, QSize, Qt, QTimer
 from PyQt5.QtGui import QKeySequence
 from PyQt5.QtWidgets import (
     QAction,
@@ -23,6 +23,7 @@ from PyQt5.QtWidgets import (
     QPushButton,
     QScrollArea,
     QShortcut,
+    QSizePolicy,
     QSlider,
     QStackedWidget,
     QStatusBar,
@@ -57,6 +58,7 @@ from .pcd_model import (
     save_multilayer_maps,
 )
 from .pcd_stage_panel import PcdStagePanel
+from .theme import THEMES, ThemePalette, build_stylesheet, layer_color
 
 
 STYLESHEET = """
@@ -157,10 +159,13 @@ class MainWindow(QMainWindow):
     def __init__(self, initial_path: Optional[Path | str] = None) -> None:
         super().__init__()
         self.setWindowTitle("2D 栅格地图微调与标注工具")
-        self.setMinimumSize(960, 740)
-        self.resize(1140, 760)
+        self.setMinimumSize(980, 740)
+        self.resize(1160, 760)
         self.setAcceptDrops(True)
-        self.setStyleSheet(STYLESHEET)
+
+        settings = QSettings("nav2-map-editor", "studio")
+        saved_theme = str(settings.value("theme", "dark"))
+        self._theme_name: str = saved_theme if saved_theme in THEMES else "dark"
 
         self.doc: Optional[MapDocument] = None
         self.annotation_doc: Optional[AnnotationDocument] = None
@@ -183,6 +188,7 @@ class MainWindow(QMainWindow):
         self._build_body()
         self._build_statusbar()
         self._bind_shortcuts()
+        self.apply_theme(self._theme_name, persist=False)
 
         app = QApplication.instance()
         if app is not None:
@@ -272,7 +278,7 @@ class MainWindow(QMainWindow):
 
         # Direct stage entry switcher (supports starting from any stage)
         stage_box = QWidget(self)
-        stage_box.setStyleSheet("background-color: transparent;")
+        stage_box.setObjectName("transparentBox")
         st_lay = QHBoxLayout(stage_box)
         st_lay.setContentsMargins(2, 0, 2, 0)
         st_lay.setSpacing(4)
@@ -284,16 +290,32 @@ class MainWindow(QMainWindow):
             (self.STAGE_ANNOTATE, "3. 栅格标注", "直接进入 Goal / 禁行区 / 限速区标注阶段"),
         ]:
             sbtn = QPushButton(label)
+            sbtn.setObjectName("stageBtn")
             sbtn.setCheckable(True)
             sbtn.setFixedHeight(28)
             sbtn.setToolTip(tip)
-            sbtn.setStyleSheet("QPushButton { padding: 2px 10px; font-size: 12px; }")
             sbtn.clicked.connect(lambda checked, target=sid: self._on_toolbar_stage_clicked(target))
             self._stage_btn_group.addButton(sbtn)
             self._stage_buttons[sid] = sbtn
             st_lay.addWidget(sbtn)
         self._stage_buttons[self.STAGE_GRID].setChecked(True)
         tb.addWidget(stage_box)
+
+        # Right-aligned spacer + Dark / Light theme toggle button
+        spacer = QWidget(self)
+        spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        spacer.setObjectName("transparentBox")
+        tb.addWidget(spacer)
+
+        self.btn_theme = QPushButton("亮色")
+        self.btn_theme.setObjectName("stageBtn")
+        self.btn_theme.setIcon(make_icon("sun", size=16))
+        self.btn_theme.setIconSize(QSize(16, 16))
+        self.btn_theme.setFixedHeight(28)
+        self.btn_theme.setCursor(Qt.PointingHandCursor)
+        self.btn_theme.setToolTip("切换亮色 / 暗色主题")
+        self.btn_theme.clicked.connect(self.toggle_theme)
+        tb.addWidget(self.btn_theme)
 
     @staticmethod
     def _sep() -> QFrame:
@@ -305,7 +327,7 @@ class MainWindow(QMainWindow):
     @staticmethod
     def _section_label(text: str) -> QLabel:
         lbl = QLabel(text)
-        lbl.setStyleSheet("color: #94a3b8; font-size: 11px; padding-left: 2px; margin-top: 2px;")
+        lbl.setObjectName("sectionLabel")
         return lbl
 
     @staticmethod
@@ -329,7 +351,7 @@ class MainWindow(QMainWindow):
         # Left stage drawer container (smooth horizontal slide between stages)
         self.stage_drawer = SlidingStackedWidget(self, duration_ms=220)
         self.stage_drawer.setObjectName("sidebar")
-        self.stage_drawer.setFixedWidth(204)
+        self.stage_drawer.setFixedWidth(206)
 
         # Stage 0: Non-destructive PCL Optimization & Live 2D/2.5D/Multi-Layer Preview Sidebar
         self.pcd_stage_panel = PcdStagePanel(self)
@@ -348,40 +370,29 @@ class MainWindow(QMainWindow):
         s_lay.setSpacing(6)
 
         grid_hdr = QLabel("阶段 2 · 栅格优化")
-        grid_hdr.setStyleSheet(
-            "color: #38bdf8; font-size: 11.5px; font-weight: 600; "
-            "padding: 3px 6px; background-color: #1b2838; border-radius: 4px;"
-        )
+        grid_hdr.setObjectName("stageHeader")
         s_lay.addWidget(grid_hdr)
 
         # Exclusive tool group shared by Brush, Rect, Fill, and Ruler
         self.tool_group = QButtonGroup(self)
         self.tool_group.setExclusive(True)
 
-        # 1. Painting & Auxiliary Tools (2 compact 3-cell rows)
-        s_lay.addWidget(self._section_label("绘制与辅助工具"))
-        for row_items in [
-            [
-                ("brush", "brush", "画笔 (B)：左键涂抹像素，按住 Shift 拖拽拉直线"),
-                ("rect", "rect", "矩形 (R)：左键拖拽填充矩形"),
-                ("polygon", "polygon", "多边形填充 (L)：左键加顶点，双击/Enter 填充，Esc 取消"),
-            ],
-            [
-                ("fill", "fill", "区域填充 (G)：点击连通色块整体替换"),
-                ("restore", "restore", "局部恢复原图 (E)：涂抹刷回导入时的原始像素"),
-                ("measure", "measure", "测距尺 (M)：左键拖拽测真实距离 (Esc 清除)"),
-            ],
+        # 1. Painting Tools (single aligned 3-cell row: Brush | Rect | Fill)
+        s_lay.addWidget(self._section_label("绘制工具"))
+        paint_row = QHBoxLayout()
+        paint_row.setSpacing(5)
+        for tid, icon_name, tip in [
+            ("brush", "brush", "画笔 (B)：左键涂抹像素，按住 Shift 拖拽拉直线"),
+            ("rect", "rect", "矩形 (R)：左键拖拽填充矩形"),
+            ("fill", "fill", "区域填充 (G)：点击连通色块整体替换"),
         ]:
-            t_row = QHBoxLayout()
-            t_row.setSpacing(5)
-            for tid, icon_name, tip in row_items:
-                btn = self._icon_btn(icon_name, tip, checkable=True, size=32)
-                btn.clicked.connect(lambda checked, t=tid: self.select_tool(t))
-                self.tool_group.addButton(btn)
-                self._tool_buttons[tid] = btn
-                t_row.addWidget(btn)
-            s_lay.addLayout(t_row)
+            btn = self._icon_btn(icon_name, tip, checkable=True, size=34)
+            btn.clicked.connect(lambda checked, t=tid: self.select_tool(t))
+            self.tool_group.addButton(btn)
+            self._tool_buttons[tid] = btn
+            paint_row.addWidget(btn)
         self._tool_buttons["brush"].setChecked(True)
+        s_lay.addLayout(paint_row)
 
         # 2. Color Swatches (single aligned 3-cell row: Black | Gray | White)
         s_lay.addWidget(self._section_label("栅格颜色"))
@@ -418,15 +429,23 @@ class MainWindow(QMainWindow):
         self.slider_size.setToolTip("画笔像素宽度 ([ / ] 键调节)")
         self.slider_size.valueChanged.connect(self._on_size_changed)
         self.lbl_brush_size = QLabel("3px")
+        self.lbl_brush_size.setObjectName("mutedInfo")
         self.lbl_brush_size.setFixedWidth(36)
         self.lbl_brush_size.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self.lbl_brush_size.setStyleSheet("font-family: monospace; color: #cbd5e1;")
         sz_top.addWidget(self.slider_size, 1)
         sz_top.addWidget(self.lbl_brush_size)
         s_lay.addLayout(sz_top)
         self._apply_slider_color(CELL_FREE)
 
-        # 4. Semi-Auto 2D Grid Cleanup (single aligned 3-cell row)
+        # 4. Ruler tool placed cleanly below
+        s_lay.addWidget(self._section_label("测距"))
+        btn_ruler = self._icon_btn("measure", "测距尺 (M)：左键拖拽测真实距离 (Esc 清除)", checkable=True, size=32)
+        btn_ruler.clicked.connect(lambda: self.select_tool("measure"))
+        self.tool_group.addButton(btn_ruler)
+        self._tool_buttons["measure"] = btn_ruler
+        s_lay.addWidget(btn_ruler)
+
+        # 5. Semi-Auto 2D Grid Cleanup (single aligned 3-cell row)
         s_lay.addWidget(self._section_label("一键清理"))
         clean_row = QHBoxLayout()
         clean_row.setSpacing(5)
@@ -554,13 +573,10 @@ class MainWindow(QMainWindow):
         s_lay.addWidget(self.btn_compare)
 
         self.btn_next_to_annotate = QPushButton("下一项：栅格标注")
-        self.btn_next_to_annotate.setIcon(make_icon("next_stage", size=16))
+        self.btn_next_to_annotate.setObjectName("primaryBtn")
+        self.btn_next_to_annotate.setIcon(make_icon("next_stage", color="#ffffff", size=16))
         self.btn_next_to_annotate.setFixedHeight(32)
         self.btn_next_to_annotate.setToolTip("完成栅格优化，抽屉式切换至栅格标注工具栏")
-        self.btn_next_to_annotate.setStyleSheet(
-            "QPushButton { background-color: #1d4ed8; border: 1px solid #3b82f6; font-weight: 600; }"
-            "QPushButton:hover { background-color: #2563eb; }"
-        )
         self.btn_next_to_annotate.clicked.connect(self.request_enter_annotation)
         s_lay.addWidget(self.btn_next_to_annotate)
 
@@ -602,9 +618,7 @@ class MainWindow(QMainWindow):
     def _bind_shortcuts(self) -> None:
         QShortcut(QKeySequence("B"), self, activated=lambda: self.select_tool("brush"))
         QShortcut(QKeySequence("R"), self, activated=lambda: self.select_tool("rect"))
-        QShortcut(QKeySequence("L"), self, activated=lambda: self.select_tool("polygon"))
         QShortcut(QKeySequence("G"), self, activated=lambda: self.select_tool("fill"))
-        QShortcut(QKeySequence("E"), self, activated=lambda: self.select_tool("restore"))
         QShortcut(QKeySequence("M"), self, activated=lambda: self.select_tool("measure"))
         QShortcut(QKeySequence("1"), self, activated=lambda: self.select_color(CELL_OCCUPIED))
         QShortcut(QKeySequence("2"), self, activated=lambda: self.select_color(CELL_UNKNOWN))
@@ -625,6 +639,77 @@ class MainWindow(QMainWindow):
         )
         QShortcut(QKeySequence("["), self, activated=lambda: self.slider_size.setValue(max(1, self.slider_size.value() - 1)))
         QShortcut(QKeySequence("]"), self, activated=lambda: self.slider_size.setValue(min(21, self.slider_size.value() + 1)))
+
+    # ------------------------------------------------------------------
+    # Theme Switching (Dark / Light)
+    # ------------------------------------------------------------------
+    def toggle_theme(self) -> None:
+        self.apply_theme("light" if self._theme_name == "dark" else "dark", persist=True)
+
+    def apply_theme(self, theme_name: str, persist: bool = True) -> None:
+        if theme_name not in THEMES:
+            return
+        self._theme_name = theme_name
+        theme: ThemePalette = THEMES[theme_name]
+        self.setStyleSheet(build_stylesheet(theme))
+
+        if persist:
+            QSettings("nav2-map-editor", "studio").setValue("theme", theme_name)
+
+        # Update theme toggle button label & icon
+        if theme_name == "dark":
+            self.btn_theme.setText("亮色")
+            self.btn_theme.setIcon(make_icon("sun", size=16))
+        else:
+            self.btn_theme.setText("暗色")
+            self.btn_theme.setIcon(make_icon("moon", size=16))
+
+        # Re-tint toolbar & sidebar monochrome icons for crisp contrast on Light/Dark
+        ic = theme.icon_color
+        for act, name in (
+            (self.act_open, "open"),
+            (self.act_save, "save"),
+            (self.act_save_as, "save_as"),
+            (self.act_undo, "undo"),
+            (self.act_redo, "redo"),
+            (self.act_reset, "reset"),
+            (self.act_fit, "fit"),
+        ):
+            act.setIcon(make_icon(name, color=ic, size=22))
+
+        for tid, icon_name in (
+            ("brush", "brush"),
+            ("rect", "rect"),
+            ("fill", "fill"),
+            ("measure", "measure"),
+        ):
+            if tid in self._tool_buttons:
+                self._tool_buttons[tid].setIcon(make_icon(icon_name, color=ic, size=20))
+
+        for btn, icon_name in (
+            (self.btn_denoise, "denoise"),
+            (self.btn_solidify, "solidify"),
+            (self.btn_crop_pad, "crop_pad"),
+        ):
+            btn.setIcon(make_icon(icon_name, color=ic, size=20))
+
+        for mid, icon_name in (
+            (self.VIEW_PLAIN, "map_plain"),
+            (self.VIEW_INFLATION, "inflation"),
+            (self.VIEW_PCD, "pcd"),
+        ):
+            if mid in self._mode_buttons:
+                self._mode_buttons[mid].setIcon(make_icon(icon_name, color=ic, size=20))
+
+        self.btn_compare.setIcon(make_icon("compare", color=theme.compare_fg, size=18))
+        self.btn_next_to_annotate.setIcon(make_icon("next_stage", color="#ffffff", size=16))
+
+        # Propagate to child panels & canvases
+        self.pcd_stage_panel.apply_theme(theme)
+        self.pcd_panel.apply_theme(theme)
+        self.annotation_panel.apply_theme(theme)
+        self.pcd_canvas_3d.apply_theme(theme)
+        self.canvas.set_theme_bg(theme.canvas_bg)
 
     # ------------------------------------------------------------------
     # Press-and-Hold Original Comparison ('V' key + Toolbar Eye Button)
@@ -976,19 +1061,24 @@ class MainWindow(QMainWindow):
                 )
                 self.pcd_canvas_3d.set_grid_previews([(f"2.5D Δz≤{step_h:.2f}m", doc.grid, elev)], 0)
             else:
-                z0, z1 = self.pcd_stage_panel.active_z_range()
-                self.pcd_canvas_3d.set_z_range(z0, z1, show_planes=True)
+                layers = self.pcd_stage_panel.layers
+                active_idx = self.pcd_stage_panel.active_layer_index
+                colored_layers = [
+                    (ly.name, ly.z_min, ly.z_max, layer_color(i))
+                    for i, ly in enumerate(layers)
+                ]
+                self.pcd_canvas_3d.set_multi_layers(colored_layers, active_index=active_idx)
                 layer_docs = rasterize_pcd_multilayer(
                     pts,
-                    self.pcd_stage_panel.layers,
+                    layers,
                     resolution=res,
                     min_points_per_cell=min_pts,
                 )
                 cards = [
-                    (f"{ly.name} [{ly.z_min:+.1f}~{ly.z_max:+.1f}m]", d.grid, None)
-                    for ly, d in layer_docs
+                    (f"{ly.name} [{ly.z_min:+.1f}~{ly.z_max:+.1f}m]", d.grid, None, layer_color(i))
+                    for i, (ly, d) in enumerate(layer_docs)
                 ]
-                self.pcd_canvas_3d.set_grid_previews(cards, self.pcd_stage_panel.active_layer_index)
+                self.pcd_canvas_3d.set_grid_previews(cards, active_idx)
         except Exception:
             self.pcd_canvas_3d.set_grid_previews([])
 
@@ -1264,15 +1354,18 @@ class MainWindow(QMainWindow):
             self._sync_compare_state()
             self.canvas_stack.setCurrentWidget(self.pcd_canvas_3d)
             self.pcd_canvas_3d.mark_dirty()
-            self.lbl_msg.setText("阶段 1 · 3D 点云优化：左键旋转/编辑，右键平移，滚轮缩放，中键或 Alt+左键随时旋转")
+            self.lbl_msg.setText("阶段 1 · 3D 点云优化：左键旋转，右键平移，滚轮缩放")
         elif stage == self.STAGE_ANNOTATE:
             self._compare_key_held = False
             self._compare_btn_held = False
             self._sync_compare_state()
             self.canvas_stack.setCurrentWidget(self.canvas)
-            if self.doc is not None and self.annotation_doc is None:
-                self.annotation_doc = AnnotationDocument.load_for_map(self.doc)
-                self.canvas.set_annotation_document(self.annotation_doc)
+            if self.doc is not None:
+                if self.annotation_doc is None:
+                    self.annotation_doc = AnnotationDocument.load_for_map(self.doc)
+                    self.canvas.set_annotation_document(self.annotation_doc)
+                elif self.annotation_doc.ensure_shape(self.doc.height, self.doc.width):
+                    self.canvas.set_annotation_document(self.annotation_doc)
             self.canvas.set_stage("annotate")
             self._sync_annotation_panel()
             self.lbl_msg.setText("阶段 3 · 栅格标注：点击放 Goal 点（默认朝上，拖拽设朝向），或绘制禁行/限速区")
@@ -1436,6 +1529,8 @@ class MainWindow(QMainWindow):
         old_w, old_h = self.doc.width, self.doc.height
         changed = crop_and_pad_grid(self.doc, pad_px=pad_px)
         if changed:
+            if self.annotation_doc is not None:
+                self.annotation_doc.ensure_shape(self.doc.height, self.doc.width)
             self.canvas.refresh_after_geometry_change(fit=True)
             self._update_ui_state()
             ox, oy, yaw = self.doc.metadata.origin

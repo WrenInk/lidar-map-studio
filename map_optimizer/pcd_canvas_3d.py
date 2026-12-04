@@ -14,6 +14,7 @@ from PyQt5.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidg
 from .icons import make_icon
 from .map_model import CELL_FREE, CELL_OCCUPIED
 from .pcd_model import PcdDocument
+from .theme import DARK_THEME, ThemePalette
 
 
 def _grid_to_preview_pixmap(
@@ -65,16 +66,25 @@ class _GridPreviewCard(QWidget):
         active: bool = False,
         compact: bool = False,
         elevation: Optional[np.ndarray] = None,
+        accent_color: Optional[str] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
         self._index = index
         self.setCursor(Qt.PointingHandCursor)
-        border = "#3b82f6" if active else "#465060"
-        bg_hdr = "#1d3a63" if active else "#242a33"
+        if accent_color:
+            border = accent_color if active else "#465060"
+            bg_hdr = accent_color if active else "#242a33"
+            hdr_fg = "#ffffff" if active else accent_color
+            border_w = "2px" if active else "1.5px"
+        else:
+            border = "#3b82f6" if active else "#465060"
+            bg_hdr = "#1d3a63" if active else "#242a33"
+            hdr_fg = "#e2e8f0"
+            border_w = "1.5px"
         self.setStyleSheet(
             f"QWidget#previewCard {{ background-color: rgba(20, 24, 31, 228); "
-            f"border: 1.5px solid {border}; border-radius: 6px; }}"
+            f"border: {border_w} solid {border}; border-radius: 6px; }}"
         )
         self.setObjectName("previewCard")
         self.setFixedWidth(198)
@@ -86,7 +96,7 @@ class _GridPreviewCard(QWidget):
         h, w = grid.shape
         hdr = QLabel(f"{title}  ({w}×{h})")
         hdr.setStyleSheet(
-            f"background-color: {bg_hdr}; color: #e2e8f0; font-size: 11px; "
+            f"background-color: {bg_hdr}; color: {hdr_fg}; font-size: 11px; "
             f"font-weight: 600; padding: 2px 5px; border-radius: 3px;"
         )
         lay.addWidget(hdr)
@@ -133,6 +143,9 @@ class Pcd3DCanvas(QWidget):
         self.z_min: float = 0.10
         self.z_max: float = 1.20
         self.show_slice_planes: bool = True
+        # Multi-layer Z bands: list of (name, z_min, z_max, hex_color)
+        self._multi_layers: List[Tuple[str, float, float, str]] = []
+        self._multi_active_idx: int = 0
 
         # 3D Orbit Camera (ROS world: Z up)
         self.target: np.ndarray = np.array([0.0, 0.0, 0.5], dtype=np.float64)
@@ -149,8 +162,20 @@ class Pcd3DCanvas(QWidget):
         self._frame_dirty: bool = True
         self._preview_visible: bool = True
         self._preview_cards: List[_GridPreviewCard] = []
+        self._theme: ThemePalette = DARK_THEME
 
         self._build_overlays()
+
+    def apply_theme(self, theme: ThemePalette) -> None:
+        self._theme = theme
+        self._view_bar.setStyleSheet(
+            f"QWidget {{ background-color: {theme.overlay_bg}; border: 1px solid {theme.overlay_border}; border-radius: 6px; }}"
+            f"QPushButton {{ background-color: {theme.btn_bg}; border: 1px solid {theme.btn_border}; border-radius: 4px; "
+            f"padding: 3px 7px; font-size: 11px; color: {theme.fg}; }}"
+            f"QPushButton:hover {{ background-color: {theme.btn_hover}; border-color: {theme.accent_border}; }}"
+            f"QPushButton:checked {{ background-color: {theme.accent}; border-color: {theme.accent_border}; color: {theme.accent_fg}; }}"
+        )
+        self.mark_dirty()
 
     def _build_overlays(self) -> None:
         root_lay = QVBoxLayout(self)
@@ -211,25 +236,21 @@ class Pcd3DCanvas(QWidget):
         # Centered empty-state open button
         root_lay.addStretch(1)
         self._empty_box = QWidget(self)
-        self._empty_box.setStyleSheet("background-color: transparent;")
+        self._empty_box.setObjectName("transparentBox")
         eb_lay = QVBoxLayout(self._empty_box)
         eb_lay.setAlignment(Qt.AlignCenter)
         eb_lay.setSpacing(8)
         self.btn_open_empty = QPushButton("选择点云文件 (.pcd)")
-        self.btn_open_empty.setIcon(make_icon("pcd_load", size=20))
+        self.btn_open_empty.setObjectName("emptyOpenBtn")
+        self.btn_open_empty.setIcon(make_icon("pcd_load", color="#ffffff", size=20))
         self.btn_open_empty.setIconSize(QSize(20, 20))
         self.btn_open_empty.setCursor(Qt.PointingHandCursor)
         self.btn_open_empty.setFixedHeight(42)
-        self.btn_open_empty.setStyleSheet(
-            "QPushButton { background-color: #2563eb; border: 1px solid #60a5fa; "
-            "border-radius: 8px; padding: 8px 20px; font-size: 13.5px; font-weight: 600; color: #ffffff; }"
-            "QPushButton:hover { background-color: #1d4ed8; }"
-        )
         self.btn_open_empty.clicked.connect(self.openPcdRequested.emit)
         eb_lay.addWidget(self.btn_open_empty)
         lbl_drop = QLabel("或直接将 .pcd 文件拖入窗口（左键旋转 · 右键平移 · 滚轮缩放）")
+        lbl_drop.setObjectName("mutedInfo")
         lbl_drop.setAlignment(Qt.AlignCenter)
-        lbl_drop.setStyleSheet("color: #94a3b8; font-size: 12px; background-color: transparent;")
         eb_lay.addWidget(lbl_drop)
         root_lay.addWidget(self._empty_box, 0, Qt.AlignCenter)
         root_lay.addStretch(1)
@@ -260,11 +281,27 @@ class Pcd3DCanvas(QWidget):
         self.z_min = float(z_min)
         self.z_max = float(z_max)
         self.show_slice_planes = bool(show_planes)
+        self._multi_layers = []
+        self._multi_active_idx = 0
+        self.mark_dirty()
+
+    def set_multi_layers(
+        self,
+        layers: List[Tuple[str, float, float, str]],
+        active_index: int = 0,
+    ) -> None:
+        """Render multiple Z-slice layers simultaneously in their assigned colors."""
+        self._multi_layers = [(str(n), float(z0), float(z1), str(c)) for n, z0, z1, c in layers]
+        self._multi_active_idx = max(0, min(int(active_index), max(0, len(self._multi_layers) - 1)))
+        self.show_slice_planes = True
+        if self._multi_layers:
+            _, z0, z1, _ = self._multi_layers[self._multi_active_idx]
+            self.z_min, self.z_max = z0, z1
         self.mark_dirty()
 
     def set_grid_previews(
         self,
-        items: List[Tuple[str, np.ndarray, Optional[np.ndarray]]],
+        items: List[Tuple],
         active_index: int = 0,
     ) -> None:
         """Update the top-right floating preview stack (1 card for 2D/2.5D, vertical stack for multi-layer)."""
@@ -274,7 +311,9 @@ class Pcd3DCanvas(QWidget):
         self._preview_cards.clear()
 
         compact = len(items) > 1
-        for idx, (title, grid, elev) in enumerate(items):
+        for idx, item in enumerate(items):
+            title, grid, elev = item[0], item[1], item[2]
+            accent = item[3] if len(item) >= 4 else None
             card = _GridPreviewCard(
                 index=idx,
                 title=title,
@@ -282,6 +321,7 @@ class Pcd3DCanvas(QWidget):
                 active=(idx == active_index),
                 compact=compact,
                 elevation=elev,
+                accent_color=accent,
                 parent=self._preview_container,
             )
             card.clicked.connect(self.previewLayerClicked.emit)
@@ -389,7 +429,8 @@ class Pcd3DCanvas(QWidget):
             pts = pts[:: max(1, n // limit)]
 
         u, v, depth, valid = self.project_points(pts, w, h)
-        rgb = np.full((h, w, 3), (26, 30, 38), dtype=np.uint8)
+        bg = QColor(self._theme.canvas_3d_bg)
+        rgb = np.full((h, w, 3), (bg.red(), bg.green(), bg.blue()), dtype=np.uint8)
 
         if np.any(valid):
             ui = u[valid].astype(np.int32)
@@ -402,18 +443,42 @@ class Pcd3DCanvas(QWidget):
             vi = vi[order]
             zv = zv[order]
 
-            lo_z, hi_z = sorted((self.z_min, self.z_max))
             colors = np.empty((len(zv), 3), dtype=np.uint8)
-            colors[:, :] = (78, 90, 108)  # high points
-            floor_m = zv < lo_z
-            colors[floor_m] = (175, 188, 202)  # floor
-            obs_m = (zv >= lo_z) & (zv <= hi_z)
-            if np.any(obs_m):
-                span = max(0.05, hi_z - lo_z)
-                t = np.clip((zv[obs_m] - lo_z) / span, 0.0, 1.0)
-                colors[obs_m, 0] = 250
-                colors[obs_m, 1] = (105.0 + 115.0 * t).astype(np.uint8)
-                colors[obs_m, 2] = (30.0 + 40.0 * (1.0 - t)).astype(np.uint8)
+            is_light = self._theme.name == "light"
+            if self._multi_layers:
+                # Base muted color for points outside all slice layers
+                colors[:, :] = (165, 177, 194) if is_light else (72, 82, 98)
+                obs_m = np.zeros(len(zv), dtype=bool)
+                # Paint non-active layers first, active layer last so active wins on overlaps
+                order_idx = [i for i in range(len(self._multi_layers)) if i != self._multi_active_idx] + [
+                    self._multi_active_idx
+                ]
+                for i in order_idx:
+                    _, lz0, lz1, col_hex = self._multi_layers[i]
+                    lo_i, hi_i = sorted((lz0, lz1))
+                    m = (zv >= lo_i) & (zv <= hi_i)
+                    if not np.any(m):
+                        continue
+                    qc = QColor(col_hex)
+                    base_rgb = np.array([qc.red(), qc.green(), qc.blue()], dtype=np.float32)
+                    span = max(0.05, hi_i - lo_i)
+                    t = np.clip((zv[m] - lo_i) / span, 0.0, 1.0).astype(np.float32)
+                    # Subtle brightness shading by local Z height within the layer
+                    shade = (0.76 + 0.24 * t)[:, None]
+                    colors[m] = np.clip(base_rgb[None, :] * shade, 0, 255).astype(np.uint8)
+                    obs_m |= m
+            else:
+                lo_z, hi_z = sorted((self.z_min, self.z_max))
+                colors[:, :] = (148, 163, 184) if is_light else (78, 90, 108)   # high points
+                floor_m = zv < lo_z
+                colors[floor_m] = (100, 116, 139) if is_light else (175, 188, 202)  # floor
+                obs_m = (zv >= lo_z) & (zv <= hi_z)
+                if np.any(obs_m):
+                    span = max(0.05, hi_z - lo_z)
+                    t = np.clip((zv[obs_m] - lo_z) / span, 0.0, 1.0)
+                    colors[obs_m, 0] = 234 if is_light else 250
+                    colors[obs_m, 1] = (88.0 + 100.0 * t).astype(np.uint8) if is_light else (105.0 + 115.0 * t).astype(np.uint8)
+                    colors[obs_m, 2] = (12.0 + 30.0 * (1.0 - t)).astype(np.uint8) if is_light else (30.0 + 40.0 * (1.0 - t)).astype(np.uint8)
 
             rgb[vi, ui] = colors
             obs_u, obs_v, obs_c = ui[obs_m], vi[obs_m], colors[obs_m]
@@ -436,7 +501,7 @@ class Pcd3DCanvas(QWidget):
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor(26, 30, 38))
+        painter.fillRect(self.rect(), QColor(self._theme.canvas_3d_bg))
 
         if self.pcd_doc is None or self.pcd_doc.num_points == 0:
             return
@@ -466,7 +531,23 @@ class Pcd3DCanvas(QWidget):
         min_x, max_x, min_y, max_y = self.pcd_doc.xy_bounds()
         lo_z, hi_z = sorted((self.z_min, self.z_max))
 
-        if self.show_slice_planes:
+        if self._multi_layers:
+            for idx, (_, lz0, lz1, col_hex) in enumerate(self._multi_layers):
+                is_active = idx == self._multi_active_idx
+                base_col = QColor(col_hex)
+                base_col.setAlpha(195 if is_active else 115)
+                pen_w = 1.6 if is_active else 1.1
+                for z_val in sorted((lz0, lz1)):
+                    painter.setPen(QPen(base_col, pen_w, Qt.DashLine))
+                    c0 = np.array([min_x, min_y, z_val])
+                    c1 = np.array([max_x, min_y, z_val])
+                    c2 = np.array([max_x, max_y, z_val])
+                    c3 = np.array([min_x, max_y, z_val])
+                    self._draw_3d_line(painter, c0, c1, w, h)
+                    self._draw_3d_line(painter, c1, c2, w, h)
+                    self._draw_3d_line(painter, c2, c3, w, h)
+                    self._draw_3d_line(painter, c3, c0, w, h)
+        elif self.show_slice_planes:
             for z_val, col in ((lo_z, QColor(249, 115, 22, 145)), (hi_z, QColor(250, 204, 21, 120))):
                 painter.setPen(QPen(col, 1.3, Qt.DashLine))
                 c0 = np.array([min_x, min_y, z_val])
@@ -488,11 +569,13 @@ class Pcd3DCanvas(QWidget):
             painter.setPen(QPen(col, 2.0))
             self._draw_3d_line(painter, orig, orig + vec, w, h)
 
-        legend = (
-            f"3D 检视 | 橙: 障碍 [{lo_z:+.2f}~{hi_z:+.2f}m] · 灰: 地面"
-            if self.show_slice_planes
-            else "3D 检视 | 2.5D 高程坡度模式"
-        )
+        if self._multi_layers:
+            parts = [f"{n}[{z0:+.1f}~{z1:+.1f}m]" for n, z0, z1, _ in self._multi_layers]
+            legend = "3D 多层 | " + " · ".join(parts)
+        elif self.show_slice_planes:
+            legend = f"3D 检视 | 橙: 障碍 [{lo_z:+.2f}~{hi_z:+.2f}m] · 灰: 地面"
+        else:
+            legend = "3D 检视 | 2.5D 高程坡度模式"
         self._draw_pill(painter, QPointF(10, 10), legend)
         painter.restore()
 

@@ -25,6 +25,7 @@ from PyQt5.QtWidgets import (
 
 from .annotation_model import GoalPoint
 from .icons import make_icon
+from .theme import ThemePalette
 
 
 class AnnotationPanel(QWidget):
@@ -59,10 +60,7 @@ class AnnotationPanel(QWidget):
 
         # Stage badge
         hdr = QLabel("阶段 3 · 栅格标注")
-        hdr.setStyleSheet(
-            "color: #38bdf8; font-size: 11.5px; font-weight: 600; "
-            "padding: 3px 6px; background-color: #1b2838; border-radius: 4px;"
-        )
+        hdr.setObjectName("stageHeader")
         lay.addWidget(hdr)
 
         # 1. Annotation Tools (Goal | Keepout | Speed | Eraser)
@@ -116,9 +114,9 @@ class AnnotationPanel(QWidget):
         self.slider_size.setValue(5)
         self.slider_size.valueChanged.connect(self._on_size_changed)
         self.lbl_size = QLabel("5px")
+        self.lbl_size.setObjectName("mutedInfo")
         self.lbl_size.setFixedWidth(34)
         self.lbl_size.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self.lbl_size.setStyleSheet("font-family: monospace; color: #cbd5e1;")
         sz_row.addWidget(self.slider_size, 1)
         sz_row.addWidget(self.lbl_size)
         m_lay.addLayout(sz_row)
@@ -138,9 +136,9 @@ class AnnotationPanel(QWidget):
         self.slider_speed.setValue(50)
         self.slider_speed.valueChanged.connect(self._on_speed_changed)
         self.lbl_speed = QLabel("50%")
+        self.lbl_speed.setObjectName("rangeAccent")
         self.lbl_speed.setFixedWidth(34)
         self.lbl_speed.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self.lbl_speed.setStyleSheet("font-family: monospace; color: #fbbf24;")
         sp_row.addWidget(self.slider_speed, 1)
         sp_row.addWidget(self.lbl_speed)
         sp_lay.addLayout(sp_row)
@@ -150,7 +148,7 @@ class AnnotationPanel(QWidget):
         for pct in (30, 50, 70):
             pbtn = QPushButton(f"{pct}%")
             pbtn.setObjectName("presetBtn")
-            pbtn.setFixedHeight(22)
+            pbtn.setFixedHeight(24)
             pbtn.clicked.connect(lambda checked, v=pct: self.slider_speed.setValue(v))
             preset_row.addWidget(pbtn)
         sp_lay.addLayout(preset_row)
@@ -167,14 +165,12 @@ class AnnotationPanel(QWidget):
         self.chk_speed = QCheckBox("限速区 (Speed)")
         self.chk_speed.setChecked(True)
         for chk in (self.chk_goals, self.chk_keepout, self.chk_speed):
-            chk.setStyleSheet("font-size: 11.5px; color: #cbd5e1;")
             chk.toggled.connect(self._emit_visibility)
             lay.addWidget(chk)
 
         self.chk_inflation = QCheckBox("膨胀参考（净空预览）")
         self.chk_inflation.setChecked(False)
         self.chk_inflation.setToolTip("临时叠加机器人半径与膨胀半径预览，方便在安全净空内落点")
-        self.chk_inflation.setStyleSheet("font-size: 11.5px; color: #94a3b8;")
         self.chk_inflation.toggled.connect(self.inflationReferenceToggled.emit)
         lay.addWidget(self.chk_inflation)
 
@@ -188,12 +184,6 @@ class AnnotationPanel(QWidget):
         gs_lay.addWidget(self._section_label("Goal 列表"))
         self.goal_list = QListWidget()
         self.goal_list.setMaximumHeight(110)
-        self.goal_list.setStyleSheet(
-            "QListWidget { background-color: #16191f; border: 1px solid #39414d; "
-            "border-radius: 4px; font-size: 11.5px; }"
-            "QListWidget::item { padding: 3px 5px; }"
-            "QListWidget::item:selected { background-color: #2563eb; color: #ffffff; }"
-        )
         self.goal_list.currentRowChanged.connect(self._on_goal_row_changed)
         gs_lay.addWidget(self.goal_list)
 
@@ -259,12 +249,9 @@ class AnnotationPanel(QWidget):
 
         # 6. Export & Previous Stage Drawer Button
         self.btn_save = QPushButton("保存并导出标注")
-        self.btn_save.setIcon(make_icon("save", size=16))
+        self.btn_save.setObjectName("primaryBtn")
+        self.btn_save.setIcon(make_icon("save", color="#ffffff", size=16))
         self.btn_save.setFixedHeight(32)
-        self.btn_save.setStyleSheet(
-            "QPushButton { background-color: #1d4ed8; border: 1px solid #3b82f6; font-weight: 600; }"
-            "QPushButton:hover { background-color: #2563eb; }"
-        )
         self.btn_save.clicked.connect(self.saveRequested.emit)
         lay.addWidget(self.btn_save)
 
@@ -288,8 +275,15 @@ class AnnotationPanel(QWidget):
     @staticmethod
     def _section_label(text: str) -> QLabel:
         lbl = QLabel(text)
-        lbl.setStyleSheet("color: #94a3b8; font-size: 11px; padding-left: 2px; margin-top: 2px;")
+        lbl.setObjectName("sectionLabel")
         return lbl
+
+    def apply_theme(self, theme: ThemePalette) -> None:
+        self._tool_buttons["eraser"].setIcon(make_icon("eraser", color=theme.icon_color, size=20))
+        self._draw_buttons["brush"].setIcon(make_icon("brush", color=theme.icon_color, size=20))
+        self._draw_buttons["rect"].setIcon(make_icon("rect", color=theme.icon_color, size=20))
+        self.btn_prev.setIcon(make_icon("prev_stage", color=theme.icon_color, size=16))
+        self.btn_save.setIcon(make_icon("save", color="#ffffff", size=16))
 
     @staticmethod
     def _icon_btn(icon_name: str, tooltip: str, checkable: bool = False, size: int = 34) -> QPushButton:

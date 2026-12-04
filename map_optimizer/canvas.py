@@ -155,27 +155,28 @@ class MapCanvas(QWidget):
         empty_lay = QVBoxLayout(self)
         empty_lay.setAlignment(Qt.AlignCenter)
         self._empty_box = QWidget(self)
-        self._empty_box.setStyleSheet("background-color: transparent;")
+        self._empty_box.setObjectName("transparentBox")
         eb_lay = QVBoxLayout(self._empty_box)
         eb_lay.setAlignment(Qt.AlignCenter)
         eb_lay.setSpacing(8)
         self.btn_open_empty = QPushButton("选择地图文件 (.yaml / .pgm)")
-        self.btn_open_empty.setIcon(make_icon("open", size=20))
+        self.btn_open_empty.setObjectName("emptyOpenBtn")
+        self.btn_open_empty.setIcon(make_icon("open", color="#ffffff", size=20))
         self.btn_open_empty.setIconSize(QSize(20, 20))
         self.btn_open_empty.setCursor(Qt.PointingHandCursor)
         self.btn_open_empty.setFixedHeight(42)
-        self.btn_open_empty.setStyleSheet(
-            "QPushButton { background-color: #2563eb; border: 1px solid #60a5fa; "
-            "border-radius: 8px; padding: 8px 20px; font-size: 13.5px; font-weight: 600; color: #ffffff; }"
-            "QPushButton:hover { background-color: #1d4ed8; }"
-        )
         self.btn_open_empty.clicked.connect(self.openMapRequested.emit)
         eb_lay.addWidget(self.btn_open_empty)
         lbl_drop = QLabel("或直接将 .yaml / .pgm / .pcd 拖入窗口")
+        lbl_drop.setObjectName("mutedInfo")
         lbl_drop.setAlignment(Qt.AlignCenter)
-        lbl_drop.setStyleSheet("color: #94a3b8; font-size: 12px; background-color: transparent;")
         eb_lay.addWidget(lbl_drop)
         empty_lay.addWidget(self._empty_box)
+        self._canvas_bg = QColor("#262b33")
+
+    def set_theme_bg(self, hex_color: str) -> None:
+        self._canvas_bg = QColor(hex_color)
+        self.update()
 
     def set_document(self, doc: Optional[MapDocument], fit: bool = True) -> None:
         self.doc = doc
@@ -628,6 +629,7 @@ class MapCanvas(QWidget):
 
         # Non-destructive Keepout & Speed mask overlays in annotation stage
         if self.stage == "annotate" and self.annotation_doc is not None:
+            self.annotation_doc.ensure_shape(h, w)
             if self.show_speed and self.annotation_doc.speed_mask.shape == (h, w):
                 sm = self.annotation_doc.speed_mask
                 s_mask = sm > 0
@@ -679,7 +681,7 @@ class MapCanvas(QWidget):
     # ------------------------------------------------------------------
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor(42, 46, 54))
+        painter.fillRect(self.rect(), self._canvas_bg)
 
         if self.stage == "pcd_opt":
             if self.pcd_doc is None or self._pixmap_pcd_opt is None:
@@ -1137,8 +1139,9 @@ class MapCanvas(QWidget):
         return removed
 
     def _apply_ann_brush(self, col: int, row: int) -> None:
-        if self.annotation_doc is None:
+        if self.annotation_doc is None or self.doc is None:
             return
+        self.annotation_doc.ensure_shape(self.doc.height, self.doc.width)
         if self.ann_tool == "keepout":
             paint_mask_brush(self.annotation_doc.keepout_mask, col, row, self.ann_brush_size, 1)
         elif self.ann_tool == "speed":
@@ -1149,8 +1152,9 @@ class MapCanvas(QWidget):
             self._erase_goals_near_pixel(col, row)
 
     def _apply_ann_stroke(self, c0: int, r0: int, c1: int, r1: int) -> None:
-        if self.annotation_doc is None:
+        if self.annotation_doc is None or self.doc is None:
             return
+        self.annotation_doc.ensure_shape(self.doc.height, self.doc.width)
         if self.ann_tool == "keepout":
             paint_mask_stroke(self.annotation_doc.keepout_mask, c0, r0, c1, r1, self.ann_brush_size, 1)
         elif self.ann_tool == "speed":
@@ -1163,8 +1167,9 @@ class MapCanvas(QWidget):
                 self._erase_goals_near_pixel(bc, br)
 
     def _apply_ann_rect(self, c0: int, r0: int, c1: int, r1: int) -> int:
-        if self.annotation_doc is None:
+        if self.annotation_doc is None or self.doc is None:
             return 0
+        self.annotation_doc.ensure_shape(self.doc.height, self.doc.width)
         if self.ann_tool == "keepout":
             return paint_mask_rect(self.annotation_doc.keepout_mask, c0, r0, c1, r1, 1)
         if self.ann_tool == "speed":

@@ -17,6 +17,7 @@ from PyQt5.QtWidgets import (
 )
 
 from .icons import make_icon
+from .theme import DARK_THEME, ThemePalette
 
 
 def make_turbo_lut_rgb() -> np.ndarray:
@@ -40,8 +41,8 @@ class VerticalRangeSlider(QWidget):
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
-        self.setMinimumSize(46, 140)
-        self.setMaximumHeight(190)
+        self.setMinimumSize(46, 84)
+        self.setMaximumHeight(148)
         self.setMouseTracking(True)
 
         self.full_min: float = -0.20
@@ -89,7 +90,7 @@ class VerticalRangeSlider(QWidget):
     def _track_rect(self) -> QRectF:
         track_w = 18.0
         x = (self.width() - track_w) * 0.5
-        h = max(40.0, self.height() - self.PAD_TOP - self.PAD_BOT)
+        h = max(24.0, self.height() - self.PAD_TOP - self.PAD_BOT)
         return QRectF(x, self.PAD_TOP, track_w, h)
 
     def _val_to_y(self, val: float) -> float:
@@ -229,8 +230,8 @@ class VerticalOpacityBar(QWidget):
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
-        self.setMinimumSize(36, 140)
-        self.setMaximumHeight(190)
+        self.setMinimumSize(36, 84)
+        self.setMaximumHeight(148)
         self.setMouseTracking(True)
         self.opacity: float = 0.55
         self._dragging: bool = False
@@ -246,7 +247,7 @@ class VerticalOpacityBar(QWidget):
     def _track_rect(self) -> QRectF:
         track_w = 12.0
         x = (self.width() - track_w) * 0.5
-        h = max(40.0, self.height() - self.PAD_TOP - self.PAD_BOT)
+        h = max(24.0, self.height() - self.PAD_TOP - self.PAD_BOT)
         return QRectF(x, self.PAD_TOP, track_w, h)
 
     def _val_to_y(self, val: float) -> float:
@@ -359,16 +360,31 @@ class PcdCompactPanel(QWidget):
         self.lbl_z_low = QLabel("—")
         self.lbl_z_low.setAlignment(Qt.AlignCenter)
         self.lbl_z_low.setStyleSheet("color: #fbbf24; font-family: monospace; font-size: 11px;")
-        lbl_op = QLabel("α")
-        lbl_op.setAlignment(Qt.AlignCenter)
-        lbl_op.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        self.lbl_op = QLabel("α")
+        self.lbl_op.setAlignment(Qt.AlignCenter)
+        self.lbl_op.setStyleSheet("color: #94a3b8; font-size: 11px;")
         bot_vals.addWidget(self.lbl_z_low, 3)
-        bot_vals.addWidget(lbl_op, 2)
+        bot_vals.addWidget(self.lbl_op, 2)
         lay.addLayout(bot_vals)
 
         self.z_slider.rangeChanged.connect(self._on_z_changed)
         self.op_bar.opacityChanged.connect(self._on_op_changed)
         self.set_loaded(False)
+
+    def apply_theme(self, theme: ThemePalette) -> None:
+        col = theme.icon_color
+        self.btn_load.setIcon(make_icon("pcd_load", color=col, size=18))
+        self.btn_all.setIcon(make_icon("pcd_full", color=col, size=18))
+        self.btn_obs.setIcon(make_icon("pcd_noground", color=col, size=18))
+        is_light = theme.name == "light"
+        z_fg = "#d97706" if is_light else "#fbbf24"
+        op_fg = "#0284c7" if is_light else "#38bdf8"
+        self.lbl_z_high.setStyleSheet(f"color: {z_fg}; font-family: monospace; font-size: 11px; font-weight: 600;")
+        self.lbl_z_low.setStyleSheet(f"color: {z_fg}; font-family: monospace; font-size: 11px; font-weight: 600;")
+        self.lbl_op_val.setStyleSheet(f"color: {op_fg}; font-family: monospace; font-size: 11px; font-weight: 600;")
+        self.lbl_op.setStyleSheet(f"color: {theme.fg_muted}; font-size: 11px;")
+        self.z_slider.update()
+        self.op_bar.update()
 
     @staticmethod
     def _icon_btn(icon_name: str, tooltip: str) -> QPushButton:

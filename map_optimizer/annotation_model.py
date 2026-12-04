@@ -226,6 +226,24 @@ class AnnotationDocument:
         self._redo_stack: List[Tuple[List[GoalPoint], np.ndarray, np.ndarray]] = []
         self.dirty: bool = False
 
+    def ensure_shape(self, height: int, width: int) -> bool:
+        """Resize/re-initialize masks when the underlying 2D map geometry changes (e.g. after crop_and_pad)."""
+        h, w = int(height), int(width)
+        if (
+            self.height == h
+            and self.width == w
+            and self.keepout_mask.shape == (h, w)
+            and self.speed_mask.shape == (h, w)
+        ):
+            return False
+        self.height = h
+        self.width = w
+        self.keepout_mask = np.zeros((h, w), dtype=np.uint8)
+        self.speed_mask = np.zeros((h, w), dtype=np.uint8)
+        self._undo_stack.clear()
+        self._redo_stack.clear()
+        return True
+
     @property
     def can_undo(self) -> bool:
         return len(self._undo_stack) > 0
